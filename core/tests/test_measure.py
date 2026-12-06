@@ -421,6 +421,41 @@ class Command(unittest.TestCase):
         self.assertEqual(cli.main(["check"], out=out, err=err), cli.USAGE)
         self.assertIn("usage: wd check <vault>", err.getvalue())
 
+    def test_plugin_commands_are_counted_and_duplicate_plugin_copies_are_not(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "vault"
+            root.mkdir()
+            other = Path(folder) / "other-vault"
+            other.mkdir()
+            home = Path(folder) / "home"
+            user_copy = home / ".claude" / "plugins" / "cache" / "demo" / "v2"
+            other_copy = home / ".claude" / "plugins" / "cache" / "demo" / "v1"
+            (user_copy / "commands").mkdir(parents=True)
+            (other_copy / "commands").mkdir(parents=True)
+            (user_copy / "commands" / "ping.md").write_text(
+                "---\ndescription: Run the ping check now.\n---\nBody.\n", encoding="utf-8"
+            )
+            (other_copy / "commands" / "ping.md").write_text(
+                "---\ndescription: Old copy that should not count.\n---\nBody.\n", encoding="utf-8"
+            )
+            (home / ".claude" / "settings.json").write_text(
+                json.dumps({"enabledPlugins": {"demo@test": True}}), encoding="utf-8"
+            )
+            (home / ".claude" / "plugins" / "installed_plugins.json").write_text(
+                json.dumps({
+                    "plugins": {
+                        "demo@test": [
+                            {"scope": "project", "projectPath": str(other),
+                             "installPath": str(other_copy)},
+                            {"scope": "user", "installPath": str(user_copy)},
+                        ]
+                    }
+                }),
+                encoding="utf-8",
+            )
+            parts = measure.session_load(root, home)
+        self.assertEqual(parts["claude-code"]["skills"], 5)
+
     @unittest.skipIf(os.geteuid() == 0, "the administrator can read every file")
     def test_a_note_that_cannot_be_read_is_a_failure(self):
         with tempfile.TemporaryDirectory() as folder:

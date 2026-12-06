@@ -27,7 +27,7 @@
     }
   },
   "check": {
-    "problems": 13,
+    "problems": 14,
     "by_kind": {
       "missing-key": 1,
       "wrong-type": 1,
@@ -39,6 +39,7 @@
       "summary-too-long": 1,
       "link-goes-nowhere": 3,
       "first-name-link": 1,
+      "short-alias": 1,
       "unlinked": 1
     }
   },

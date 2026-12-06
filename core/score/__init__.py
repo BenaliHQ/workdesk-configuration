@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from wd import notes, places
@@ -258,9 +259,24 @@ def table(report):
 
 
 def save(report, state):
-    scratch = state / (".%s.%d" % (REPORT, os.getpid()))
-    scratch.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    os.replace(str(scratch), str(state / REPORT))
+    state = Path(state)
+    state.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+    made = None
+    try:
+        handle, made = tempfile.mkstemp(prefix=".%s." % REPORT, suffix=".tmp", dir=str(state))
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(made, str(state / REPORT))
+        made = None
+    finally:
+        if made is not None:
+            try:
+                os.unlink(made)
+            except OSError:
+                pass
     return state / REPORT
 
 

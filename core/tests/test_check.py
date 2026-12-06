@@ -127,6 +127,23 @@ class AgainstTheDeclaration(unittest.TestCase):
             [(sample.TERM, "name-not-heading")],
         )
 
+    def test_an_empty_name_fails(self):
+        self.assertEqual(
+            after(swap(sample.SAM, "name: Sam Rivera", "name:")),
+            [(sample.SAM, "name-not-heading")],
+        )
+
+    def test_a_persons_one_word_alias_fails(self):
+        self.assertEqual(
+            after(swap(sample.SAM, "aliases: [Samuel Rivera]", "aliases: [Sam]")),
+            [(sample.SAM, "short-alias")],
+        )
+        # A two-word alias is fine.
+        self.assertEqual(
+            after(swap(sample.SAM, "aliases: [Samuel Rivera]", "aliases: [Sam R.]")),
+            [],
+        )
+
     def test_a_name_is_used_once(self):
         # The second note with the name is the one reported, in any linkable home.
         twin = "objects/terms/acme.md"
@@ -186,6 +203,12 @@ class TheSummary(unittest.TestCase):
         self.assertEqual(
             after(self.note(" ".join(["word"] * 61))), [(LEE, "summary-too-long")])
 
+    def test_words_inside_inline_backticks_count_toward_the_summary(self):
+        self.assertEqual(
+            after(self.note(" ".join(["word"] * 59) + " `wd init`")),
+            [(LEE, "summary-too-long")],
+        )
+
     def test_only_the_first_paragraph_is_the_summary(self):
         self.assertEqual(after(self.note("Short.\n\n" + " ".join(["word"] * 200))), [])
 
@@ -233,6 +256,12 @@ class Links(unittest.TestCase):
     def test_a_link_to_a_passage_of_the_note_itself(self):
         text = sample.CLEAN[sample.SAM] + "\nA marked line. ^note1\n\nSee [[#^note1]] and [[#^note2]].\n"
         self.assertEqual(after({sample.SAM: text}), [(sample.SAM, "link-goes-nowhere")])
+
+    def test_a_link_to_a_missing_heading_fails(self):
+        missing = sample.CLEAN[sample.SAM] + "\nSee [[%s#No Such Heading]].\n" % sample.MEETING[:-3]
+        self.assertEqual(after({sample.SAM: missing}), [(sample.SAM, "link-goes-nowhere")])
+        present = sample.CLEAN[sample.SAM] + "\nSee [[%s#Decisions]].\n" % sample.MEETING[:-3]
+        self.assertEqual(after({sample.SAM: present}), [])
 
     def test_the_same_dead_link_twice_is_one_problem(self):
         text = sample.CLEAN[sample.SAM] + "\n[[gone]] and again [[gone|Gone]].\n"
@@ -363,6 +392,7 @@ class TheTestVault(unittest.TestCase):
     # Worked out by reading the notes, not by running the command.
     KNOWN = [
         ("objects/people/marcus.md", "missing-key"),
+        ("objects/people/marcus.md", "short-alias"),
         ("objects/people/marcus.md", "unlinked"),
         ("objects/terms/reading-room.md", "wrong-type"),
         ("objects/terms/reading-room.md", "key-order"),
@@ -438,10 +468,10 @@ class Command(unittest.TestCase):
         self.assertEqual(result.returncode, cli.FAILED)
         self.assertEqual(stage0.changed_files(before, after_run), [])
         self.assertEqual(stage1.check_report_problems(report), [])
-        self.assertEqual(len(report["problems"]), 13)
-        self.assertRegex(result.stdout, r"(?m)^13 problems$")
+        self.assertEqual(len(report["problems"]), 14)
+        self.assertRegex(result.stdout, r"(?m)^14 problems$")
         self.assertRegex(result.stdout, r"(?m)^  A link goes nowhere\s+3$")
-        self.assertIn("objects/people/marcus.md\n  It is missing the keys name, aliases and private.",
+        self.assertIn("objects/people/marcus.md\n  It is missing the keys name and private.",
                       result.stdout)
 
     def test_a_long_list_is_cut_short_on_the_screen_and_whole_in_the_report(self):

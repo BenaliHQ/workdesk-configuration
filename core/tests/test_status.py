@@ -84,10 +84,16 @@ class ThePage(unittest.TestCase):
         self.assertNotIn("](", self.page)
 
     def test_the_notes_in_each_home(self):
-        homes = [home for _, home in places.OBJECT_HOMES] + places.SIGNAL_HOMES + places.SOURCE_HOMES
+        homes = (
+            [home for _, home in places.OBJECT_HOMES]
+            + places.SIGNAL_HOMES
+            + places.SOURCE_HOMES
+            + [places.WRITING]
+        )
         counts = {home: 1 for _, home in places.OBJECT_HOMES}
         counts.update({"signals/briefs": 0, "signals/syntheses": 1, "sources/recordings": 1,
-                       "sources/links": 0, "sources/sessions": 0, "sources/captures": 0})
+                       "sources/links": 0, "sources/sessions": 0, "sources/captures": 0,
+                       "writing": 0})
         start = self.lines.index("## Notes in each home") + 2
         self.assertEqual(
             self.lines[start:start + len(homes)],
