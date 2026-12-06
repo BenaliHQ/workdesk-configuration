@@ -26,7 +26,7 @@ SOURCE_HOMES = declarations.source_homes()
 WRITING = "writing"
 # The files at the top of a vault. They are for agents and for the
 # status page, so a link from one is not a connection between notes.
-ROOT_FILES = ("AGENTS.md", "CLAUDE.md", "status.md")
+ROOT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "status.md")
 
 
 def home():

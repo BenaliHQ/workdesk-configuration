@@ -23,7 +23,7 @@ SAMPLES = PRODUCT / "samples"
 
 # The root files that are copied. The third, `status.md`, is written
 # last, by the same code as `wd status`.
-RULEBOOK_FILES = ("AGENTS.md", "CLAUDE.md")
+RULEBOOK_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 # Where each runtime looks for skills: Claude Code, then Codex.
 SKILL_FOLDERS = (".claude/skills", ".agents/skills")
 SKILL_PAGE = "SKILL.md"

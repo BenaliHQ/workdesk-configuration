@@ -54,7 +54,7 @@ FOLDERS = [
     "signals/briefs/",
     "signals/syntheses/",
 ]
-ROOT_FILES = ["AGENTS.md", "CLAUDE.md", "status.md"]
+ROOT_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "status.md"]
 HIDDEN_FOLDERS = [".obsidian/", ".claude/skills/", ".agents/skills/"]
 
 # Build spec, "Commands".
