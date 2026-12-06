@@ -114,6 +114,7 @@ def make_vault(root, samples=False):
         (root / folder).mkdir(parents=True)
     (root / "AGENTS.md").write_text("# The rulebook\n\nWrite full names.\n", encoding="utf-8")
     (root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+    (root / "GEMINI.md").write_text("@AGENTS.md\n", encoding="utf-8")
     (root / "status.md").write_text("# Status\n\nWritten by a program.\n", encoding="utf-8")
     for place in finish.SKILL_FOLDERS:
         for name in finish.SKILLS:
@@ -251,7 +252,7 @@ class Declarations(unittest.TestCase):
 
 class Layout(unittest.TestCase):
     GOOD = [
-        "AGENTS.md", "CLAUDE.md", "status.md", ".obsidian/app.json",
+        "AGENTS.md", "CLAUDE.md", "GEMINI.md", "status.md", ".obsidian/app.json",
         ".claude/skills/track/SKILL.md", "writing/2026-11-12.md",
         "sources/recordings/2026-11-12-acme.md", "signals/briefs/2026-11-12.md",
     ] + ["%s/one.md" % home for _, home, _ in finish.OBJECT_TYPES]
@@ -366,7 +367,7 @@ class Graph(unittest.TestCase):
         self.assertEqual(
             GOOD_GRAPH["search"],
             r"-path:/^sources\// -path:/^signals\/briefs\// "
-            r"-path:/^AGENTS\.md$/ -path:/^CLAUDE\.md$/ -path:/^status\.md$/",
+            r"-path:/^AGENTS\.md$/ -path:/^CLAUDE\.md$/ -path:/^GEMINI\.md$/ -path:/^status\.md$/",
         )
         turned = dict(GOOD_GRAPH, search=" ".join(reversed(finish.graph_filter())))
         self.assertEqual(finish.graph_problems(turned, GOOD_APP), [])
@@ -375,12 +376,12 @@ class Graph(unittest.TestCase):
         # Obsidian matches these words anywhere in a path, so each hides
         # notes that are meant to show.
         for loose in (
-            "-path:sources -path:signals/briefs -file:AGENTS.md -file:CLAUDE.md -file:status.md",
-            "-path:sources/ -path:signals/briefs/ -file:AGENTS.md -file:CLAUDE.md -file:status.md",
-            '-path:"sources/" -path:"signals/briefs/" -file:"AGENTS" -file:CLAUDE -path:status.md',
+            "-path:sources -path:signals/briefs -file:AGENTS.md -file:CLAUDE.md -file:GEMINI.md -file:status.md",
+            "-path:sources/ -path:signals/briefs/ -file:AGENTS.md -file:CLAUDE.md -file:GEMINI.md -file:status.md",
+            '-path:"sources/" -path:"signals/briefs/" -file:"AGENTS" -file:CLAUDE -file:GEMINI -path:status.md',
         ):
             problems = finish.graph_problems(dict(GOOD_GRAPH, search=loose), GOOD_APP)
-            self.assertEqual(len(problems), 10, loose)
+            self.assertEqual(len(problems), 12, loose)
             self.assertIn("graph.json: sources/ is not hidden", problems)
             self.assertIn("graph.json: status.md is not hidden", problems)
 
@@ -393,7 +394,7 @@ class Graph(unittest.TestCase):
 
     def test_nothing_does_not_get_through(self):
         self.assertEqual(len(finish.graph_problems(None, None)), 2)
-        self.assertEqual(len(finish.graph_problems({}, {})), 15)
+        self.assertEqual(len(finish.graph_problems({}, {})), 16)
 
     def test_link_updating_must_be_on(self):
         for app in ({}, {"alwaysUpdateLinks": False}, {"alwaysUpdateLinks": "true"}):
@@ -416,7 +417,8 @@ class Graph(unittest.TestCase):
         self.assertEqual(len(finish.graph_problems(graph, GOOD_APP)), 1)
 
     def test_what_must_be_hidden(self):
-        kept = [finish.file_filter("AGENTS.md"), finish.file_filter("CLAUDE.md")]
+        kept = [finish.file_filter("AGENTS.md"), finish.file_filter("CLAUDE.md"),
+                finish.file_filter("GEMINI.md")]
         graph = dict(GOOD_GRAPH, search=" ".join(kept))
         self.assertEqual(
             finish.graph_problems(graph, GOOD_APP),
@@ -460,8 +462,8 @@ class Init(unittest.TestCase):
     def test_no_vault_and_an_empty_folder_do_not_get_through(self):
         self.assertEqual(len(finish.init_problems(self.root)), 1)
         self.root.mkdir()
-        # 15 folders, 3 root files, 8 skill pages and 2 settings.
-        self.assertEqual(len(finish.init_problems(self.root)), 28)
+        # 15 folders, 4 root files, 8 skill pages and 2 settings.
+        self.assertEqual(len(finish.init_problems(self.root)), 29)
 
     def test_a_missing_folder_file_or_skill_is_named(self):
         make_vault(self.root)

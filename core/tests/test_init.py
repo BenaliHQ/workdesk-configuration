@@ -253,14 +253,15 @@ class Init(unittest.TestCase):
         } | {".claude", ".agents"}))
         files = sorted(name for name in made if not name.endswith("/"))
         self.assertEqual(files, sorted(
-            ["AGENTS.md", "CLAUDE.md", "status.md", ".obsidian/app.json", ".obsidian/graph.json"]
+            ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "status.md",
+             ".obsidian/app.json", ".obsidian/graph.json"]
             + ["%s/%s/SKILL.md" % (place, name)
                for place in finish.SKILL_FOLDERS for name in finish.SKILLS]
         ))
 
     def test_the_rulebook_and_the_skills_are_copies_of_the_product(self):
         run(["init", self.vault])
-        for name in ("AGENTS.md", "CLAUDE.md"):
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
             self.assertEqual((self.vault / name).read_bytes(), (PRODUCT / name).read_bytes())
         for place in (".claude/skills", ".agents/skills"):
             for name in finish.SKILLS:
@@ -855,7 +856,7 @@ class GraphSetting(unittest.TestCase):
         self.assertEqual(
             search,
             r"-path:/^sources\// -path:/^signals\/briefs\// "
-            r"-path:/^AGENTS\.md$/ -path:/^CLAUDE\.md$/ -path:/^status\.md$/",
+            r"-path:/^AGENTS\.md$/ -path:/^CLAUDE\.md$/ -path:/^GEMINI\.md$/ -path:/^status\.md$/",
         )
         self.assertEqual(search.split(), finish.graph_filter())
         for home in places.SOURCE_HOMES:
@@ -873,6 +874,7 @@ class GraphSetting(unittest.TestCase):
             "signals/briefs/2026-11-11.md",
             "AGENTS.md",
             "CLAUDE.md",
+            "GEMINI.md",
             "status.md",
         ]
         shown = [

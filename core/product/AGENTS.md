@@ -25,7 +25,8 @@ This vault turns what the owner saves, records and writes into one linked body o
 | `signals/briefs/` | The daily brief |
 | `signals/syntheses/` | What several sources say on one subject |
 | `AGENTS.md` | This rulebook |
-| `CLAUDE.md` | One line that loads this rulebook |
+| `CLAUDE.md` | One line that loads this rulebook for Claude |
+| `GEMINI.md` | One line that loads this rulebook for Gemini |
 | `status.md` | What is running |
 
 An object's type is its folder. Create no other folder. The hidden folders `.obsidian/`, `.claude/skills/` and `.agents/skills/` hold settings and skills. Leave them alone. Program code and logs live outside the vault.
@@ -72,8 +73,13 @@ A passage is a marked block in a source, such as `^p0042`.
 17. The owner corrects things by writing "fix:". A correction outranks every source, now and later. Apply it with `wd fix` and never overrule one.
 18. A source or person with `private: true` is private. Its content never goes into a summary or a brief.
 19. Nothing leaves the vault for another tool, service or message unless the owner sends it. One exception: the Linear alert, sent by a program once a day at most.
-20. The vault holds no tasks. Write no to-do lists, statuses or due dates here. A promise the owner made shows in the brief.
+20. Active initiatives, projects, milestones, statuses and tasks live in Linear, not here. Write no to-do lists, statuses or due dates in this vault. Each note under `objects/projects/` holds context, history and its Linear link.
 21. `status.md` and everything under `signals/` are written by programs. Never edit them by hand.
+
+## Agents and devices
+
+- **Across agents:** `AGENTS.md` is the one rulebook for every agent. Claude loads it through `CLAUDE.md` and `.claude/skills/`. Gemini loads it through `GEMINI.md` or `AGENTS.md` and `.agents/skills/`. Codex and GrokBot read `AGENTS.md` (and Codex reads `.agents/skills/`).
+- **Across devices:** Obsidian Sync keeps this vault in sync across machines and phone. Only one machine runs scheduled background programs at a time, so automated writes never collide. Use paths relative to the vault root and never hardcode machine paths.
 
 ## The commands
 

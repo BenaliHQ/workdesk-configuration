@@ -160,7 +160,7 @@ FOLDERS = [
     "writing",
     "signals/briefs", "signals/syntheses",
 ]
-ROOT_FILES = ("AGENTS.md", "CLAUDE.md", "status.md")
+ROOT_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "status.md")
 # Build spec, S1.3: `wd init` creates the root files, all three. It
 # writes `status.md` the way `wd status` does.
 FILES_FROM_INIT = ROOT_FILES
