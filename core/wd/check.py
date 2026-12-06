@@ -54,6 +54,7 @@ KINDS = [
     ("summary-too-long", "The summary is too long"),
     ("link-goes-nowhere", "A link goes nowhere"),
     ("first-name-link", "A link to a person shows one word"),
+    ("short-alias", "An alias for a person has one word"),
     ("unlinked", "An object has no link in or out"),
 ]
 LABELS = dict(KINDS)
@@ -93,13 +94,26 @@ def key_order(declared):
     )
 
 
+def _lines_outside_fences(text):
+    """Lines of text outside fenced code blocks, keeping inline backticks."""
+    kept, inside = [], False
+    for line in text.split("\n"):
+        if notes.FENCE.match(line):
+            inside = not inside
+            continue
+        if not inside:
+            kept.append(line)
+    return kept
+
+
 def summary(body):
     """The lines of the first paragraph after the title.
 
     The title is the first heading. A note that goes from its title
     straight to a section has no summary, which is within the limit.
+    Words inside inline backticks are kept so they count toward the limit.
     """
-    lines = notes.without_code(body).split("\n")
+    lines = _lines_outside_fences(body)
     start = next(
         (number + 1 for number, line in enumerate(lines) if notes.HEADING.match(line)), 0
     )
@@ -119,6 +133,39 @@ def sections(body):
         if match:
             found.append(match.group(1))
     return found
+
+
+def heading_key(text):
+    """Normalize a heading for Obsidian-style link matching."""
+    return " ".join(text.strip().split()).lower()
+
+
+def headings(text):
+    """Every heading in a note's body, normalized for matching."""
+    _, body = notes.front(text)
+    found = set()
+    for line in notes.without_code(body).split("\n"):
+        match = notes.HEADING.match(line)
+        if match:
+            found.add(heading_key(match.group(1)))
+    return found
+
+
+def parse_list(raw):
+    """Parse a flow list `[a, b]` or joined YAML list `- a - b` into items."""
+    text = (raw or "").strip()
+    if not text or text == "[]":
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [notes.plain(item) for item in inner.split(",") if notes.plain(item)]
+    if text.startswith("- "):
+        parts = re.split(r"(?:^|\s+)-\s+", text)
+        return [notes.plain(item) for item in parts if notes.plain(item)]
+    item = notes.plain(text)
+    return [item] if item else []
 
 
 def markers(text):
@@ -159,17 +206,29 @@ def object_problems(note, kind, declared, text):
             % (", ".join(written), ", ".join(wanted))
         )))
 
-    if declared["linkable"] and keys.get("name"):
-        heading = notes.first_heading(body)
-        if not heading:
-            found.append(problem(note, "name-not-heading", (
-                "Its name is \"%s\", but it has no heading." % keys["name"]
-            )))
-        elif heading != keys["name"]:
-            found.append(problem(note, "name-not-heading", (
-                "Its name is \"%s\", but its first heading is \"%s\"."
-                % (keys["name"], heading)
-            )))
+    if declared["linkable"] and "name" in keys:
+        name_value = keys["name"].strip()
+        if not name_value:
+            found.append(problem(note, "name-not-heading", "Its name is empty."))
+        else:
+            heading = notes.first_heading(body)
+            if not heading:
+                found.append(problem(note, "name-not-heading", (
+                    "Its name is \"%s\", but it has no heading." % name_value
+                )))
+            elif heading != name_value:
+                found.append(problem(note, "name-not-heading", (
+                    "Its name is \"%s\", but its first heading is \"%s\"."
+                    % (name_value, heading)
+                )))
+
+    if kind == "person" and "aliases" in keys:
+        for alias in parse_list(keys["aliases"]):
+            if len(notes.words(alias)) < 2:
+                found.append(problem(note, "short-alias", (
+                    "Its alias \"%s\" has fewer than two words. "
+                    "A person's alias has two words or more." % alias
+                )))
 
     has = sections(body)
     always = [name for name in declared["sections"] if name not in MAY_BE_LEFT_OUT]
@@ -217,6 +276,12 @@ def link_problems(vault, note):
               and part[1:] not in markers(vault.text(resolved))):
             why = "Its link to %s goes nowhere: %s has no passage %s." % (
                 written, resolved, part)
+        elif part and not part.startswith("^") and resolved.endswith(".md"):
+            target_headings = headings(vault.text(resolved))
+            wanted_parts = [heading_key(piece) for piece in part.split("#") if piece.strip()]
+            if not wanted_parts or any(piece not in target_headings for piece in wanted_parts):
+                why = "Its link to %s goes nowhere: %s has no heading \"%s\"." % (
+                    written, resolved, part)
         if why and written not in nowhere:
             nowhere.add(written)
             found.append(problem(note, "link-goes-nowhere", why))

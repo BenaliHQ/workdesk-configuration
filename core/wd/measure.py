@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from wd import graph, notes, places
@@ -167,8 +168,33 @@ def skill_files(folder):
     return found
 
 
-def plugin_skill_folders(home, root):
-    """The skills folder of every Claude Code plugin that is installed and switched on.
+def _pick_plugin_entry(entries, root_real):
+    """Pick the single active install entry for one plugin in `root`.
+
+    A local or project install matching `root` wins over a user install.
+    An install scoped to a different project is ignored.
+    """
+    project_match = None
+    user_match = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        where = entry.get("installPath")
+        if not isinstance(where, str) or not where:
+            continue
+        scope = entry.get("scope")
+        project = entry.get("projectPath")
+        if scope in ("project", "local") or project:
+            if isinstance(project, str) and project and root_real:
+                if os.path.realpath(project) == root_real:
+                    project_match = where
+        else:
+            user_match = where
+    return project_match or user_match
+
+
+def plugin_install_folders(home, root):
+    """One install folder per Claude Code plugin that is installed and switched on.
 
     The settings are layered: the user's file, then the vault's, then
     the vault's local file. Each later file wins, plugin by plugin. So
@@ -194,15 +220,44 @@ def plugin_skill_folders(home, root):
     except ValueError:
         return []
     plugins = installed.get("plugins", {}) if isinstance(installed, dict) else {}
+    root_real = os.path.realpath(str(root)) if Path(root).exists() else ""
     folders = []
     for name in sorted(plugins if isinstance(plugins, dict) else {}):
+        if name not in switched_on:
+            continue
         entries = plugins[name] if isinstance(plugins[name], list) else [plugins[name]]
-        for entry in entries:
-            where = entry.get("installPath") if isinstance(entry, dict) else None
-            if name in switched_on and isinstance(where, str) and where:
-                # A path that does not start at the top is under the .claude folder.
-                folders.append((claude / where) / "skills")
+        where = _pick_plugin_entry(entries, root_real)
+        if where:
+            # A path that does not start at the top is under the .claude folder.
+            folders.append(claude / where)
     return folders
+
+
+def plugin_skill_folders(home, root):
+    """The skills folder of every Claude Code plugin that is installed and switched on."""
+    return [folder / "skills" for folder in plugin_install_folders(home, root)]
+
+
+def command_words(folders, seen):
+    """Every plugin command description (`commands/*.md`)."""
+    total = 0
+    for folder in folders:
+        folder = Path(folder)
+        if not folder.is_dir():
+            continue
+        for here, names, file_names in os.walk(str(folder), followlinks=True):
+            names[:] = sorted(name for name in names if not name.startswith("."))
+            for name in sorted(file_names):
+                if not name.endswith(".md"):
+                    continue
+                path = Path(here) / name
+                real = os.path.realpath(str(path))
+                if real in seen:
+                    continue
+                seen.add(real)
+                keys, _ = notes.front(read(path))
+                total += len(notes.words(keys.get("description", "")))
+    return total
 
 
 def skill_words(folders, seen):
@@ -230,6 +285,7 @@ def session_load(root, home):
     """
     root, home = Path(root), Path(home)
     seen = set()
+    plugin_roots = plugin_install_folders(home, root)
     claude = {
         "instructions": sum(
             with_imports(path, seen)
@@ -243,10 +299,16 @@ def session_load(root, home):
             rule_words(folder, seen)
             for folder in (home / ".claude" / "rules", root / ".claude" / "rules")
         ),
-        "skills": skill_words(
-            [home / ".claude" / "skills", root / ".claude" / "skills"]
-            + plugin_skill_folders(home, root),
-            seen,
+        "skills": (
+            skill_words(
+                [home / ".claude" / "skills", root / ".claude" / "skills"]
+                + [folder / "skills" for folder in plugin_roots],
+                seen,
+            )
+            + command_words(
+                [folder / "commands" for folder in plugin_roots],
+                seen,
+            )
         ),
     }
     seen = set()
@@ -322,9 +384,22 @@ def save(report, state, name=REPORT):
     """Write a report into machine state, whole or not at all."""
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True)
-    scratch = state / (".%s.%d" % (name, os.getpid()))
-    scratch.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    os.replace(str(scratch), str(state / name))
+    data = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+    made = None
+    try:
+        handle, made = tempfile.mkstemp(prefix=".%s." % name, suffix=".tmp", dir=str(state))
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(made, str(state / name))
+        made = None
+    finally:
+        if made is not None:
+            try:
+                os.unlink(made)
+            except OSError:
+                pass
     return state / name
 
 

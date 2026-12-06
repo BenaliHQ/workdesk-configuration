@@ -13,6 +13,7 @@ and a rename, and writes nothing else.
 import datetime
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from wd import check, measure, notes, places
@@ -160,6 +161,9 @@ def build(root, home, written=None):
     """
     vault = notes.Vault(root)
     counts = {folder: len(names) for folder, names in measure.homes(vault).items()}
+    counts[places.WRITING] = len(
+        [name for name in vault.notes if places.in_home(name, places.WRITING)]
+    )
     report = check.examine(vault)
     load = session_words(vault.root, home)
     written = written or datetime.datetime.now().astimezone().replace(microsecond=0)
@@ -187,16 +191,24 @@ def write(root, text, before):
     path = Path(root) / PAGE
     if current(path) != before:
         raise StatusError("%s changed while this ran, so nothing was written." % path)
-    scratch = Path(root) / (".%s.%d.tmp" % (PAGE, os.getpid()))
+    data = text.encode("utf-8")
+    made = None
     try:
-        scratch.write_text(text, encoding="utf-8")
-        os.replace(str(scratch), str(path))
+        handle, made = tempfile.mkstemp(prefix=".%s." % PAGE, suffix=".tmp", dir=str(root))
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(made, str(path))
+        made = None
     except OSError as problem:
-        try:
-            scratch.unlink()
-        except OSError:
-            pass
         raise StatusError("%s could not be written: %s" % (path, problem))
+    finally:
+        if made is not None:
+            try:
+                os.unlink(made)
+            except OSError:
+                pass
     return path
 
 
