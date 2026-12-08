@@ -68,6 +68,48 @@ def score(arguments, out, err):
     return scorer.run(arguments, out, err)
 
 
+def add(arguments, out, err):
+    """`wd add <vault> <file>`: bring a source into its permanent home."""
+    from wd import ingest
+    return ingest.run(arguments, out, err)
+
+
+def link(arguments, out, err):
+    """`wd link <vault>`: link every exact mention of an object."""
+    from wd import linker
+    return linker.run(arguments, out, err)
+
+
+def process(arguments, out, err):
+    """`wd process <vault> <source>`: turn a source into objects and history lines."""
+    from wd import process as processor
+    return processor.run(arguments, out, err)
+
+
+def track(arguments, out, err):
+    """`wd track <vault> "<phrase>"`: track a word or phrase as a term."""
+    from wd import ops
+    return ops.run_track(arguments, out, err)
+
+
+def fix(arguments, out, err):
+    """`wd fix <vault> "<text>"`: apply an operator correction."""
+    from wd import ops
+    return ops.run_fix(arguments, out, err)
+
+
+def find(arguments, out, err):
+    """`wd find <vault> <query>`: find an object by name."""
+    from wd import ops
+    return ops.run_find(arguments, out, err)
+
+
+def pack(arguments, out, err):
+    """`wd pack <vault> <name>`: gather <=800-word context bundle for one object."""
+    from wd import ops
+    return ops.run_pack(arguments, out, err)
+
+
 # Commands that are built. Each maps a name to a function that takes
 # the remaining arguments, where to print, and returns a code.
 BUILT = {
@@ -76,6 +118,13 @@ BUILT = {
     "score": score,
     "status": status,
     "graph-setting": graph_setting,
+    "add": add,
+    "process": process,
+    "link": link,
+    "track": track,
+    "fix": fix,
+    "find": find,
+    "pack": pack,
 }
 
 
