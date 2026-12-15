@@ -7,6 +7,7 @@ import datetime
 import os
 import re
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from wd import declarations, notes, places
@@ -26,9 +27,34 @@ class WriteError(ValueError):
 
 
 def slugify(text):
-    """Lowercase kebab-case filename stem."""
-    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", (text or "").strip().lower()).strip("-")
+    """Lowercase ASCII-folded kebab-case filename stem (e.g. Jimena Núñez -> jimena-nunez)."""
+    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", folded.strip().lower()).strip("-")
     return cleaned or "untitled"
+
+
+def norm_key(text):
+    """Case/space/accent-insensitive key for duplicate detection (e.g. Agent Base == Agentbase)."""
+    folded = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", "", folded.lower())
+
+
+def normalize_domain(url):
+    """Extract lowercase bare domain from a URL or website string."""
+    raw = (url or "").strip().lower()
+    raw = re.sub(r"^https?://", "", raw)
+    raw = re.sub(r"^www\.", "", raw)
+    return raw.split("/", 1)[0].strip()
+
+
+def normalize_phone(phone):
+    """Normalize a phone number to digits (preserving leading + if present)."""
+    digits = re.sub(r"\D+", "", phone or "")
+    if not digits:
+        return ""
+    if len(digits) == 10:
+        return "+1" + digits
+    return "+" + digits
 
 
 def yaml_scalar(value):

@@ -23,7 +23,7 @@ for folder in (CORE, TESTS):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from wd import check, cli, ingest, init, linker, notes, ops, process, writer  # noqa: E402
+from wd import check, cli, ingest, init, linker, notes, ops, process, sessions, writer  # noqa: E402
 
 
 class IngestTests(unittest.TestCase):
@@ -40,15 +40,16 @@ class IngestTests(unittest.TestCase):
             self.assertEqual(dry["passages"], 2)
 
             res = ingest.add_source(vault, raw, kind="meeting-recording", title="Acme Sync",
-                                    date="2026-11-12", apply=True)
+                                    date="2026-11-12", apply=True, state_dir=Path(folder) / "state")
             self.assertTrue((vault / res["path"]).is_file())
             text = (vault / res["path"]).read_text(encoding="utf-8")
             self.assertIn("^p0001", text)
             self.assertIn("^p0002", text)
-            self.assertIn("sha256-original: " + res["sha256"], text)
+            # Hash is stored in machine state, not cluttering frontmatter.
+            self.assertNotIn("sha256-original:", text)
 
             dup = ingest.add_source(vault, raw, kind="meeting-recording", title="Acme Sync",
-                                    date="2026-11-12", apply=True)
+                                    date="2026-11-12", apply=True, state_dir=Path(folder) / "state")
             self.assertTrue(dup["duplicate"])
             self.assertEqual(dup["path"], res["path"])
 
@@ -257,6 +258,61 @@ class ProcessCasesTests(unittest.TestCase):
             self.assertIn("private: true", m08_text)
             # Private fact must NOT leak onto Sam Rivera
             self.assertNotIn("raise prices before spring", sam_path.read_text(encoding="utf-8"))
+
+    def test_relationship_gate_accent_folding_and_sqlite_sessions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            vault = Path(folder) / "vault"
+            state = Path(folder) / "state"
+            init.make(vault, with_samples=True)
+            self.assertEqual(writer.slugify("Jimena Núñez"), "jimena-nunez")
+            self.assertEqual(writer.norm_key("Agent Base"), writer.norm_key("Agentbase"))
+
+            raw = Path(folder) / "call.md"
+            raw.write_text(
+                "Robin Hale: Talking with Sam Rivera about Amazon and Elon Musk.\n\n"
+                "Sam Rivera: Our client Harbor Works is moving forward.\n",
+                encoding="utf-8",
+            )
+            added = ingest.add_source(vault, raw, kind="meeting-recording", title="Gate Check",
+                                      date="2026-12-15", apply=True, state_dir=state)
+            ext = {
+                "title": "Gate Check",
+                "summary": "Reviewed Harbor Works with Sam Rivera.",
+                "meeting_type": "client",
+                "attendees": [{"name": "Robin Hale"}, {"name": "Sam Rivera"}],
+                "people": [{"name": "Elon Musk", "summary": "Mentioned in passing.", "passage": "p0001"}],
+                "companies": [
+                    {"name": "Amazon", "summary": "Mentioned.", "passage": "p0001"},
+                    {"name": "Harbor Works", "relationship": "client", "summary": "Active client.", "passage": "p0002"},
+                ],
+                "projects": [{"name": "Random Topic", "summary": "Not in Linear.", "passage": "p0002"}],
+                "quotes": [{"by": "Speaker A", "title": "Bad", "text": "moving forward", "passage": "p0002"}],
+            }
+            process.process_meeting(
+                vault, added["path"], extraction=ext, apply=True,
+                owner_name="Robin Hale", strict_gates=True, state_dir=state,
+            )
+            # Owner, Elon Musk, Amazon, Random Topic, and Speaker A quote all blocked!
+            self.assertFalse((vault / "objects/people/robin-hale.md").exists())
+            self.assertFalse((vault / "objects/people/elon-musk.md").exists())
+            self.assertFalse((vault / "objects/companies/amazon.md").exists())
+            self.assertFalse((vault / "objects/projects/random-topic.md").exists())
+            self.assertFalse((vault / "objects/quotes/bad.md").exists())
+            # Real client company created!
+            self.assertTrue((vault / "objects/companies/harbor-works.md").is_file())
+            # Explicit processing state recorded
+            pstate = json.loads((state / "processed.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(v["state"] == "done" for v in pstate.values()))
+
+            # SQLite session store strips <system-reminder> bloat
+            sessions.store_session(
+                "sess-1", "2026-12-15", "claude", "claude-opus", "Test",
+                "User: hi\n<system-reminder>HUGE DUMP</system-reminder>\nAssistant: hello\n",
+                state_dir=state,
+            )
+            row = sessions.get_session("sess-1", state_dir=state)
+            self.assertNotIn("HUGE DUMP", row["body"])
+            self.assertIn("Assistant: hello", row["body"])
 
 
 if __name__ == "__main__":

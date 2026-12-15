@@ -6,104 +6,71 @@ This vault turns what the owner saves, records and writes into one linked body o
 
 | Folder | Holds |
 |---|---|
-| `sources/` | What came in, kept as it arrived |
-| `sources/recordings/` | Meeting recordings |
+| `sources/` | Raw inputs, kept whole and never moved |
+| `sources/recordings/` | Meeting and call transcripts (with `^pXXXX` passage markers) |
 | `sources/links/` | Articles, posts, videos, podcasts, books |
-| `sources/sessions/` | Agent sessions |
-| `sources/captures/` | Things the owner captured |
-| `objects/` | What the owner knows |
-| `objects/people/` | People |
-| `objects/companies/` | Companies |
-| `objects/projects/` | One context note per project |
+| `sources/sessions/` | Short summaries of meaningful AI sessions (raw logs live in SQLite) |
+| `sources/captures/` | Quick mobile voice or typed drops |
+| `objects/` | The knowledge graph, one note per real thing |
+| `objects/people/` | People with a direct relationship or verified meeting attendance |
+| `objects/companies/` | Companies with a real business relationship |
+| `objects/projects/` | Real Linear projects only (`linear:` required) |
 | `objects/terms/` | Words and phrases the owner tracks |
 | `objects/concepts/` | Named ideas and who they come from |
-| `objects/meetings/` | Meetings |
-| `objects/decisions/` | Decisions |
-| `objects/quotes/` | Exact words and their passage |
-| `writing/` | The owner's daily note, journal, reading notes and memos |
-| `signals/` | What Workdesk writes for the owner unasked |
-| `signals/briefs/` | The daily brief |
-| `signals/syntheses/` | What several sources say on one subject |
+| `objects/meetings/` | Meetings and substantive calls |
+| `objects/decisions/` | Durable decisions (30-day durability test) |
+| `objects/quotes/` | Verbatim memorable quotes by a named human |
+| `writing/` | Owner's private writing (daily notes, journal, memos, books, church) |
+| `signals/` | What Workdesk writes unasked |
+| `signals/briefs/` | Reserved for optional daily briefs |
+| `signals/syntheses/` | Cross-source insights on one subject |
 | `AGENTS.md` | This rulebook |
 | `CLAUDE.md` | One line that loads this rulebook for Claude |
 | `GEMINI.md` | One line that loads this rulebook for Gemini |
-| `status.md` | What is running |
+| `status.md` | Auto-generated vault health and counts |
 
-An object's type is its folder. Create no other folder. The hidden folders `.obsidian/`, `.claude/skills/` and `.agents/skills/` hold settings and skills. Leave them alone. Program code and logs live outside the vault.
+An object's type is its folder. Create no unapproved folder. Leave `.obsidian/`, `.claude/skills/` and `.agents/skills/` alone. Program code, dedup hashes, processing state and raw session SQLite logs live outside the vault in `~/.local/state/workdesk/core/`.
 
 ## An object
 
-1. The title. It is the object's exact name.
-2. A summary.
-3. `## Currently`, on people, companies and projects: one line per present fact, ending with its date and its source.
-4. Other sections for its type.
-5. `## History`, newest first. A history line is one dated line: what changed, from which passage, and whether it was stated, reported, inferred or a correction.
-
-A passage is a marked block in a source, such as `^p0042`.
+1. The title (exact name).
+2. A short summary (at most 3 lines and 60 words).
+3. `## Currently`, on people, companies and projects: dated present facts (`YYYY-MM-DD`, source).
+4. Other sections for its type (`## Decisions`, `## Promises`, `## Detail` on meetings).
+5. `## History`, newest first, program-owned: `- YYYY-MM-DD | fact | basis | source | run-id`.
 
 ## The rules
 
 **Sources**
+1. Never edit, move, rename or delete a source body. Every statement points to its source (and `^pXXXX` passage on recordings). Quotes match word for word.
+2. Never infer processing state from `produced: []` alone; programs track explicit state (`done`, `skipped`, `failed`) in machine state.
 
-1. Never edit, move, rename or delete a source.
-2. Every statement you write points to the passage it came from. A quote matches its source word for word. What no source says, leave out or mark as inferred.
+**Relationship and durability gates**
+3. Write full names always. Never link or create a person from a first name alone, a speaker label (`Speaker A`) or a phone number. Never create a person note for the vault owner.
+4. Only create a `person` note for verified attendees or direct relationships (never celebrities or passing mentions). Match on `email`, then `phone`, then exact name or alias.
+5. Only create a `company` note for real business relationships (`internal`, `client`, `prospect`, `partner`, `vendor`). Never create company notes for SaaS tools or Big Tech mentioned in passing. Match on `website` domain first.
+6. Only create a `project` note for a real Linear project (`linear:` required). Active initiatives, projects, milestones, statuses and tasks live in Linear, never duplicated here.
+7. Only create a `decision` note for durable choices that still matter 30 days later (never scheduling or tasks). Never delete replaced decisions; link `replaced-by`.
+8. `by`, `from`, `company` and `attendees` stay plain text when no object note exists; `wd link` upgrades them when an exact note exists.
+9. Never merge two people or companies without the owner's yes. Renames go through Obsidian so links follow.
 
-**Names and links**
+**Objects and safety**
+10. `## History`, frontmatter, `status.md` and `signals/` are program-owned. Use `wd` commands (`wd fix`, `wd track`, `wd check`, `wd status`) so changes stay atomic.
+11. `writing/` is the owner's. Agents read it and never edit, move or add to it.
+12. Operator `fix:` corrections outrank every source, now and later.
+13. `private: true` content never reaches a summary, context pack or signal.
+14. Nothing leaves the vault for another tool unless the owner sends it.
 
-3. Write a person's full name and an object's exact name, always. A program links every exact mention.
-4. A first name on its own is never linked and never becomes a person. Leave it as plain text and say the full name is unknown. Do not guess.
-5. One note per real thing. Look before anything new is made: use `wd find`, or the object's folder while that command is not built. People match on email, companies on web address.
-6. Never merge two people or two companies unless the owner says so. If two notes look like the same person or company, do nothing and say so once.
-7. Renames go through Obsidian, so every link follows. Never rename or move a note with a shell command or a file tool.
-8. Every link opens a real note and has a real reason. No filler links.
+## Commands
 
-**Objects**
-
-9. Every object opens with a summary: three lines and 60 words at most.
-10. `## History` is written by programs. Never edit it by hand.
-11. A change to what an object says needs its history line in the same save. So make the change with a `wd` command, which writes both.
-12. Programs write frontmatter. Add no key and invent no alias.
-13. A fact under `## Currently` carries the date a source last stated it. A mention does not refresh it. People and companies are aging at 90 days and stale at 180. Projects are aging at 30 and stale at 90. When you use an aging or stale fact, say its date.
-14. Nothing is deleted. Meetings, decisions and quotes stay true as dated history. A replaced decision points to the one that replaced it.
-15. A program checks every note you write. Run `wd check .` after you write one and at the end of the session.
-
-**The owner's**
-
-16. `writing/` is the owner's. Read it. Never edit it, move it or add to it.
-17. The owner corrects things by writing "fix:". A correction outranks every source, now and later. Apply it with `wd fix` and never overrule one.
-18. A source or person with `private: true` is private. Its content never goes into a summary or a brief.
-19. Nothing leaves the vault for another tool, service or message unless the owner sends it. One exception: the Linear alert, sent by a program once a day at most.
-20. Active initiatives, projects, milestones, statuses and tasks live in Linear, not here. Write no to-do lists, statuses or due dates in this vault. Each note under `objects/projects/` holds context, history and its Linear link.
-21. `status.md` and everything under `signals/` are written by programs. Never edit them by hand.
+Run from the vault root (write commands take `--dry-run` or `--apply`):
+`wd find` · `wd pack` · `wd fix` · `wd track` · `wd check .` · `wd status . --apply` · `wd add` · `wd process` · `wd link`
 
 ## Agents and devices
 
-- **Across agents:** `AGENTS.md` is the one rulebook for every agent. Claude loads it through `CLAUDE.md` and `.claude/skills/`. Gemini loads it through `GEMINI.md` or `AGENTS.md` and `.agents/skills/`. Codex and GrokBot read `AGENTS.md` (and Codex reads `.agents/skills/`).
-- **Across devices:** Obsidian Sync keeps this vault in sync across machines and phone. Only one machine runs scheduled background programs at a time, so automated writes never collide. Use paths relative to the vault root and never hardcode machine paths.
+- **Across agents:** `AGENTS.md` is the one rulebook. Claude loads `CLAUDE.md` and `.claude/skills/`. Gemini loads `GEMINI.md` or `AGENTS.md` and `.agents/skills/`. Codex and GrokBot read `AGENTS.md`.
+- **Across devices:** Obsidian Sync keeps the vault identical across MacBook Air, Mac Mini and phone. Only the Mac Mini runs scheduled background programs (single-writer rule). Use relative vault paths only.
 
-## The commands
+## Style
 
-Run these from the vault's root. A command that writes takes `--dry-run` to show what it would do and `--apply` to do it.
-
-| Command | Does |
-|---|---|
-| `wd find <name>` | Finds an object by name |
-| `wd pack <name>` | Gathers the context on one object in one bundle |
-| `wd fix "<text>"` | Applies a correction and records it as the owner's |
-| `wd track "<phrase>"` | Creates a term and links its mentions |
-| `wd status . --apply` | Writes `status.md` |
-| `wd check .` | Checks the vault and the notes you wrote |
-| `wd add` | Brings a source in and gives it its permanent place |
-| `wd process` | Turns a meeting recording into objects and history lines |
-| `wd link` | Links every exact mention of an object |
-
-`wd brief` and `wd tick` run on a schedule. `wd init`, `wd graph-setting`, `wd score` and `wd install` are for setup. Run those only when the owner asks.
-
-A command that is not built yet says so itself. Tell the owner in one plain sentence. Do not do its job by hand in a way that breaks a rule.
-
-## Writing for the owner
-
-- Plain words. Short sentences. The answer first.
-- No em dashes.
-- Full names and exact dates, not "recently".
-- Say what you did and what you could not do. Then stop.
+Plain words, short sentences, exact dates (`YYYY-MM-DD`), full names, no em dashes.
