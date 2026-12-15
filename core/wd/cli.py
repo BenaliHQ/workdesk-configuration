@@ -110,6 +110,12 @@ def pack(arguments, out, err):
     return ops.run_pack(arguments, out, err)
 
 
+def tick(arguments, out, err):
+    """`wd tick <vault> [--watch] [--linear]`: dead-man's switch and durable review."""
+    from wd import watch
+    return watch.run(arguments, out, err)
+
+
 # Commands that are built. Each maps a name to a function that takes
 # the remaining arguments, where to print, and returns a code.
 BUILT = {
@@ -125,6 +131,7 @@ BUILT = {
     "fix": fix,
     "find": find,
     "pack": pack,
+    "tick": tick,
 }
 
 
