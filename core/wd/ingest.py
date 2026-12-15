@@ -1,27 +1,38 @@
-"""`wd add <vault> <file>`: bring a source into its permanent home with passage markers.
+"""`wd add <vault> <file>`: bring a source into its permanent home.
 
-A source is kept whole, gets its original SHA-256 hash (`sha256-original`),
-and receives block passage markers (`^p0001`, `^p0002`, ...) on every
-speaker turn or paragraph. If an identical source (same `sha256-original`)
-already exists in that home, `wd add` reports it and makes no duplicate.
+A source is kept whole and never moved.
+- Dedup hashes (`sha256-original`) live in machine state (`ingested.json`),
+  keeping note frontmatter clean for Obsidian.
+- Block passage markers (`^p0001`, `^p0002`, ...) are added on
+  `meeting-recording` sources only (not on links, captures, or sessions).
+- Each source kind gets only the properties that belong to it.
 """
 
 import datetime
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
-from wd import declarations, notes, places, writer
+from wd import check, declarations, notes, places, writer
 
 MARKER_AT_END = re.compile(r"(?:^|[ \t])\^p\d+[ \t]*$")
 DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})[-_ ]+(.*)$")
-SPEAKER_LINE = re.compile(r"^([A-Z][A-Za-z0-9 .'-]{1,40}):\s+\S")
+SPEAKER_LINE = re.compile(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s+|[A-Z][A-Za-z0-9 .'-]{1,40}:\s+\S)")
+OLD_BOILERPLATE = re.compile(
+    r"^Verbatim transcript from Granola public API\..*?step 2\.\s*$",
+    re.MULTILINE,
+)
+
+LINK_KINDS = ("article", "post", "video", "podcast", "book")
+INGEST_INDEX = "ingested.json"
 
 USAGE = (
     "usage: wd add <vault> <file> [--kind <kind>] [--title <title>] "
     "[--date <YYYY-MM-DD>] [--author <author>] [--sent-by <who>] "
-    "[--private] [--dry-run | --apply]"
+    "[--recorder <name>] [--origin <name>] [--private] [--dry-run | --apply]"
 )
 
 
@@ -29,9 +40,71 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _load_ingest_index(state_dir=None):
+    path = (Path(state_dir) if state_dir else places.state_dir()) / INGEST_INDEX
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_ingest_index(index, state_dir=None):
+    base = Path(state_dir) if state_dir else places.state_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    made = None
+    try:
+        handle, made = tempfile.mkstemp(prefix=".%s." % INGEST_INDEX, suffix=".tmp", dir=str(base))
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(made, str(base / INGEST_INDEX))
+        made = None
+    finally:
+        if made is not None:
+            try:
+                os.unlink(made)
+            except OSError:
+                pass
+
+
+def parse_raw_yaml_list(raw_text, key_names):
+    """Extract a clean list of strings for any of `key_names` from raw YAML frontmatter."""
+    lines = raw_text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return []
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return []
+    for i in range(1, end):
+        for key in key_names:
+            prefix = key + ":"
+            if not lines[i].startswith(prefix):
+                continue
+            rest = lines[i][len(prefix):].strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                return check.parse_list(rest)
+            items = []
+            j = i + 1
+            while j < end and re.match(r"^\s+-\s+", lines[j]):
+                val = re.sub(r"^\s+-\s+", "", lines[j]).strip()
+                items.append(notes.plain(val))
+                j += 1
+            if items:
+                return [x for x in items if x]
+            if rest:
+                return [notes.plain(rest)]
+    return []
+
+
 def mark_passages(body):
     """Split body into blocks and append ` ^p0001`, ` ^p0002`, ... to each block."""
-    raw_lines = body.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
+    cleaned_body = OLD_BOILERPLATE.sub("", body)
+    raw_lines = cleaned_body.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
     if not any(line.strip() for line in raw_lines):
         return "", 0
 
@@ -51,7 +124,6 @@ def mark_passages(body):
                 blocks.append("\n".join(current))
                 current = []
             continue
-        # Start a new block on each speaker turn if adjacent turns had no blank line.
         if current and SPEAKER_LINE.match(line):
             blocks.append("\n".join(current))
             current = [line]
@@ -75,22 +147,32 @@ def mark_passages(body):
     return "\n\n".join(marked) + "\n", number
 
 
+def infer_recorder(source_path, old_keys, raw_text):
+    """Infer recorder (`granola`, `google-meet`, `phone`, `manual`) from source metadata."""
+    head = raw_text[:1500].lower()
+    if "phone-call-with" in source_path.name.lower():
+        return "phone"
+    fmt = (old_keys.get("source-format") or old_keys.get("recorder") or "").lower()
+    if "granola" in fmt or "granola-url" in head or "granola-note-id" in head:
+        return "granola"
+    if "google-meet" in fmt or "meet" in fmt or "docs.google.com" in head:
+        return "google-meet"
+    return "manual"
+
+
 def infer_kind(source_path, keys, body):
     """Guess a source kind when `--kind` is not passed."""
-    raw_kind = (keys.get("kind") or keys.get("type") or "").strip().lower()
+    raw_kind = (keys.get("kind") or keys.get("source-kind") or keys.get("type") or "").strip().lower()
     valid = set(declarations.SOURCE_KINDS) - {"calendar"}
     if raw_kind in valid:
         return raw_kind
     if raw_kind in ("transcript", "meeting-transcript", "recording", "granola", "call"):
         return "meeting-recording"
     if raw_kind in ("bookmark", "web", "link"):
-        return "article"
+        url = (keys.get("source-url") or keys.get("url") or "").lower()
+        return "post" if ("x.com/" in url and "/status/" in url) else "article"
     if raw_kind in ("session", "session-log"):
         return "agent-session"
-    stem = source_path.stem.lower()
-    if any(word in stem for word in ("meeting", "call", "sync", "review", "session", "audit", "transcript")):
-        if sum(1 for line in body.splitlines() if SPEAKER_LINE.match(line)) >= 2:
-            return "meeting-recording"
     if sum(1 for line in body.splitlines() if SPEAKER_LINE.match(line)) >= 3:
         return "meeting-recording"
     return "capture"
@@ -106,8 +188,7 @@ def infer_date(source_path, keys):
     match = DATE_PREFIX.match(source_path.stem)
     if match:
         return match.group(1)
-    mtime = datetime.date.fromtimestamp(source_path.stat().st_mtime)
-    return mtime.isoformat()
+    return datetime.date.fromtimestamp(source_path.stat().st_mtime).isoformat()
 
 
 def infer_title(source_path, keys, body):
@@ -126,27 +207,30 @@ def infer_title(source_path, keys, body):
     return stem.replace("-", " ").replace("_", " ").strip().title() or "Untitled"
 
 
-def find_existing_by_hash(root, home_folder, digest):
-    """Return relative path if a source with `sha256-original == digest` already exists."""
+def find_existing_by_hash(root, home_folder, digest, state_dir=None):
+    """Return relative path if `digest` is already recorded in machine state or frontmatter."""
+    index = _load_ingest_index(state_dir)
+    entry = index.get(digest)
+    if isinstance(entry, dict) and entry.get("vault") == str(Path(root).resolve()):
+        rel = entry.get("path", "")
+        if rel and (Path(root) / rel).is_file():
+            return rel
     folder = Path(root) / home_folder
-    if not folder.is_dir():
-        return None
-    for path in sorted(folder.glob("*.md")):
-        try:
-            keys, _ = notes.front(path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-        if keys.get("sha256-original", "").strip() == digest:
-            return path.relative_to(Path(root)).as_posix()
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.md")):
+            try:
+                keys, _ = notes.front(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            if keys.get("sha256-original", "").strip() == digest:
+                return path.relative_to(Path(root)).as_posix()
     return None
 
 
 def add_source(root, source_path, kind=None, title=None, date=None, author="",
-               sent_by="", private=False, meta=None, apply=False):
-    """Prepare (and if `apply=True`, write) one source into `root`.
-
-    Returns a dict: `path`, `kind`, `sha256`, `passages`, `duplicate`, `text`.
-    """
+               sent_by="", recorder="", origin="", private=False, meta=None,
+               apply=False, state_dir=None):
+    """Prepare (and if `apply=True`, write) one source into `root`."""
     root = Path(root).resolve()
     source_path = Path(source_path).expanduser().resolve()
     raw_bytes = source_path.read_bytes()
@@ -162,7 +246,7 @@ def add_source(root, source_path, kind=None, title=None, date=None, author="",
         raise ValueError("Unsupported source kind: %s" % chosen_kind)
 
     home_folder = source_decls[chosen_kind]["home"]
-    existing = find_existing_by_hash(root, home_folder, digest)
+    existing = find_existing_by_hash(root, home_folder, digest, state_dir=state_dir)
     if existing:
         return {
             "path": existing,
@@ -173,10 +257,8 @@ def add_source(root, source_path, kind=None, title=None, date=None, author="",
             "text": "",
         }
 
-    chosen_date = (date or meta.get("date") or infer_date(source_path, old_keys)).strip()
+    chosen_date = (date or meta.get("date") or infer_date(source_path, old_keys)).strip()[:10]
     chosen_title = (title or meta.get("title") or infer_title(source_path, old_keys, body)).strip()
-    chosen_author = author or meta.get("author") or old_keys.get("author", "")
-    chosen_sent_by = sent_by or meta.get("sent-by") or old_keys.get("sent-by", "")
     is_private = bool(
         private
         or meta.get("private")
@@ -184,7 +266,12 @@ def add_source(root, source_path, kind=None, title=None, date=None, author="",
         or str(old_keys.get("sensitivity", "")).strip().lower() in ("sensitive", "private", "confidential")
     )
 
-    marked_body, passage_count = mark_passages(body)
+    # Passage markers on meeting-recording ONLY; clean body on links, captures, sessions.
+    if chosen_kind == "meeting-recording":
+        final_body, passage_count = mark_passages(body)
+    else:
+        final_body = body.replace("\r\n", "\n").strip("\n") + "\n"
+        passage_count = 0
 
     slug = writer.slugify(chosen_title)
     filename = "%s-%s.md" % (chosen_date, slug) if not slug.startswith(chosen_date) else "%s.md" % slug
@@ -195,35 +282,78 @@ def add_source(root, source_path, kind=None, title=None, date=None, author="",
         counter += 1
     rel_path = target.relative_to(root).as_posix()
 
+    # Clean, per-kind frontmatter (no sha256-original clutter; stored in machine state).
     fm = {
         "type": "source",
         "kind": chosen_kind,
         "title": chosen_title,
         "date": chosen_date,
-        "author": chosen_author,
-        "sent-by": chosen_sent_by,
-        "status": "saved",
-        "starred": False,
         "private": is_private,
-        "take": "",
+        "starred": False,
         "produced": [],
-        "sha256-original": digest,
     }
-    if meta.get("attendees"):
-        fm["attendees"] = [
-            ("%s <%s>" % (a["name"], a["email"]) if isinstance(a, dict) and a.get("email")
-             else (a["name"] if isinstance(a, dict) else str(a)))
-            for a in meta["attendees"]
-        ]
-    elif old_keys.get("attendees"):
-        fm["attendees"] = old_keys["attendees"]
-    if old_keys.get("url") or meta.get("url"):
-        fm["url"] = meta.get("url") or old_keys.get("url")
+    key_order = ["type", "kind", "title", "date", "private", "starred", "produced"]
 
-    key_order = source_decls[chosen_kind]["required-keys"]
-    rendered = writer.format_frontmatter(fm, key_order) + "\n\n" + marked_body
+    if chosen_kind == "meeting-recording":
+        rec_name = recorder or meta.get("recorder") or infer_recorder(source_path, old_keys, raw_text)
+        fm["recorder"] = rec_name
+        key_order.append("recorder")
+        src_url = meta.get("source-url") or old_keys.get("granola-url") or old_keys.get("source-url") or old_keys.get("url")
+        if src_url:
+            fm["source-url"] = src_url
+            key_order.append("source-url")
+        if meta.get("attendees"):
+            invitees = [
+                ("%s <%s>" % (a["name"], a["email"]) if isinstance(a, dict) and a.get("email")
+                 else (a["name"] if isinstance(a, dict) else str(a)))
+                for a in meta["attendees"]
+            ]
+        else:
+            invitees = parse_raw_yaml_list(raw_text, ("invitees", "attendees-from-source", "attendees"))
+        if invitees:
+            fm["invitees"] = invitees
+            key_order.append("invitees")
+
+    elif chosen_kind in LINK_KINDS:
+        url = meta.get("url") or old_keys.get("source-url") or old_keys.get("url") or ""
+        platform = meta.get("platform") or old_keys.get("platform") or ""
+        chosen_author = author or meta.get("author") or old_keys.get("author") or ""
+        handle = meta.get("author-handle") or old_keys.get("author-handle") or ""
+        published = (meta.get("published") or old_keys.get("published") or "")[:10]
+        chosen_sent = sent_by or meta.get("sent-by") or old_keys.get("sent-by") or ""
+        fm.update({
+            "url": url,
+            "platform": platform,
+            "author": chosen_author,
+            "author-handle": handle,
+            "published": published,
+            "sent-by": chosen_sent,
+            "status": "saved",
+            "take": "",
+        })
+        key_order += ["url", "platform", "author", "author-handle", "published", "sent-by", "status", "take"]
+
+    elif chosen_kind == "agent-session":
+        fm["agent"] = meta.get("agent") or old_keys.get("agent") or ""
+        fm["model"] = meta.get("model") or old_keys.get("model") or ""
+        fm["session-id"] = meta.get("session-id") or old_keys.get("session-id") or ""
+        key_order += ["agent", "model", "session-id"]
+
+    elif chosen_kind == "capture":
+        fm["origin"] = origin or meta.get("origin") or old_keys.get("origin") or "typed"
+        key_order.append("origin")
+
+    rendered = writer.format_frontmatter(fm, key_order) + "\n\n" + final_body
     if apply:
         writer.write_atomic(root, target, rendered, before=None)
+        index = _load_ingest_index(state_dir)
+        index[digest] = {
+            "vault": str(root),
+            "path": rel_path,
+            "kind": chosen_kind,
+            "added_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        _save_ingest_index(index, state_dir)
 
     return {
         "path": rel_path,
@@ -244,6 +374,8 @@ def run(arguments, out, err):
     date = None
     author = ""
     sent_by = ""
+    recorder = ""
+    origin = ""
     private = False
     meta_path = None
     positional = []
@@ -257,7 +389,7 @@ def run(arguments, out, err):
             dry_run = True
         elif arg == "--private":
             private = True
-        elif arg in ("--kind", "--title", "--date", "--author", "--sent-by", "--meta"):
+        elif arg in ("--kind", "--title", "--date", "--author", "--sent-by", "--recorder", "--origin", "--meta"):
             if i + 1 >= len(arguments):
                 print(USAGE, file=err)
                 return 2
@@ -273,6 +405,10 @@ def run(arguments, out, err):
                 author = val
             elif arg == "--sent-by":
                 sent_by = val
+            elif arg == "--recorder":
+                recorder = val
+            elif arg == "--origin":
+                origin = val
             elif arg == "--meta":
                 meta_path = val
         elif arg.startswith("-"):
@@ -282,7 +418,7 @@ def run(arguments, out, err):
             positional.append(arg)
         i += 1
 
-    if len(positional) != 2 or (apply and dry_run) or (not apply and not dry_run):
+    if len(positional) != 2 or (apply == dry_run):
         print(USAGE, file=err)
         return 2
 
@@ -306,15 +442,17 @@ def run(arguments, out, err):
     try:
         result = add_source(
             root, source_file, kind=kind, title=title, date=date,
-            author=author, sent_by=sent_by, private=private, meta=meta, apply=apply,
+            author=author, sent_by=sent_by, recorder=recorder, origin=origin,
+            private=private, meta=meta, apply=apply,
         )
     except (ValueError, OSError, writer.WriteError) as problem:
         print("wd add: %s" % problem, file=err)
         return 1
 
     if result["duplicate"]:
-        print("Already in vault (same sha256-original): %s" % result["path"], file=out)
+        print("Already in vault (same sha256): %s" % result["path"], file=out)
         return 0
     verb = "Added" if apply else "Would add"
-    print("%s %s (%s, %d passages)" % (verb, result["path"], result["kind"], result["passages"]), file=out)
+    suffix = ", %d passages" % result["passages"] if result["passages"] else ""
+    print("%s %s (%s%s)" % (verb, result["path"], result["kind"], suffix), file=out)
     return 0

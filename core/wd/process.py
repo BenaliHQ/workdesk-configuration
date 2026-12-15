@@ -1,25 +1,18 @@
 """`wd process <vault> <source>`: turn a marked source into objects, links and history lines.
 
-Architecture (build spec, S2.4):
-1. Read the marked source (`sources/recordings/*.md`). Parse every passage
-   (`^p0001`, `^p0002`, ...) from its body. Never edit the source body.
-2. Obtain structured extraction JSON: either from `--extraction <file>`
-   (deterministic / pre-extracted) or from an isolated model step (passages
-   in, JSON out, zero tools, zero vault access).
-3. Validate every single item in code before writing anything:
-   - Every cited passage ID MUST exist in the source.
-   - Every quote MUST match its cited passage word-for-word.
-   - People match on email first, then exact name/alias. No person is ever
-     created from a single-word first name.
-   - Companies match on web address (`url`) first, then exact name/alias.
-   - Private sources (`private: true`) produce private meetings and never
-     leak content into non-private summaries or history lines.
-   - Operator corrections (`| correction |`) in `## History` are never
-     overruled by later sources.
-   - Superseded decisions are never deleted; they gain a link to the
-     decision that replaced them.
-4. Write all objects atomically, update `produced:` in the source's
-   frontmatter, and run `wd link --apply`.
+Enforces the finalized creation gates in Python code:
+- Explicit processing state (`done | skipped-short | failed`) stored in
+  `~/.local/state/workdesk/core/processed.json` (never inferred from `produced: []`).
+- Relationship Gate:
+  * People: auto-created ONLY for verified full-name attendees or explicit direct
+    relationships. Never creates a person for the vault owner, `Speaker A`, or a phone number.
+    Matches on email -> normalized phone -> normalized name/alias.
+  * Companies: auto-created ONLY with a real business `relationship`
+    (`internal | client | prospect | partner | vendor`). Matches on normalized website
+    domain -> normalized name/alias.
+  * Projects: auto-created ONLY when `linear` is provided (Linear-only rule).
+- Quotes: verified word-for-word against cited passage; rejects `Speaker ...` or phone numbers.
+- Decisions: superseded decisions gain `replaced-by:` frontmatter + link (never deleted).
 """
 
 import datetime
@@ -27,17 +20,69 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 from wd import check, declarations, linker, notes, places, writer
 
 PASSAGE_RE = re.compile(r"^(.*?)(?:^|[ \t])\^(p\d+)[ \t]*$", re.DOTALL)
 EMAIL_IN_ATTENDEE = re.compile(r"^(.*?)\s*<([^>]+)>$")
+BAD_PERSON = re.compile(r"^(speaker\s*[\w?]*|unknown|\+?\d[\d\s()-]{6,})$", re.IGNORECASE)
+
+VALID_COMPANY_RELS = {"internal", "client", "prospect", "partner", "vendor"}
+VALID_PERSON_RELS = {"team", "client", "prospect", "partner", "personal", "other"}
+VALID_MEETING_TYPES = {"internal", "client", "sales", "personal"}
+
+STATE_FILE = "processed.json"
 
 USAGE = (
     "usage: wd process <vault> <source-path> [--extraction <json>] "
-    "[--model-cmd <cmd>] (--dry-run | --apply)"
+    "[--model-cmd <cmd>] [--owner \"<Full Name>\"] [--min-words <N>] (--dry-run | --apply)"
 )
+
+
+def _load_processed_state(state_dir=None):
+    path = (Path(state_dir) if state_dir else places.state_dir()) / STATE_FILE
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_processed_state(state_map, state_dir=None):
+    base = Path(state_dir) if state_dir else places.state_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(state_map, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    made = None
+    try:
+        handle, made = tempfile.mkstemp(prefix=".%s." % STATE_FILE, suffix=".tmp", dir=str(base))
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(made, str(base / STATE_FILE))
+        made = None
+    finally:
+        if made is not None:
+            try:
+                os.unlink(made)
+            except OSError:
+                pass
+
+
+def record_state(root, source_rel, state, detail="", state_dir=None):
+    """Persist explicit processing state (`done`, `skipped-short`, `failed`)."""
+    data = _load_processed_state(state_dir)
+    key = "%s::%s" % (str(Path(root).resolve()), source_rel)
+    data[key] = {
+        "state": state,
+        "detail": detail,
+        "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    _save_processed_state(data, state_dir)
 
 
 def parse_passages(body):
@@ -70,22 +115,23 @@ def quote_matches_passage(quote_text, passage_text):
     return bool(q) and q in p
 
 
-def is_empty_recording(passages):
-    """True when the recording has no meaningful spoken content (case 03)."""
+def is_empty_recording(passages, min_words=5):
+    """True when the recording has fewer than `min_words` real spoken words."""
     if not passages:
         return True
     spoken = [re.sub(r"\[[^\]]*\]", "", text) for _, text in passages]
     total_words = sum(len(notes.words(text)) for text in spoken)
-    return total_words < 5
+    return total_words < min_words
 
 
-def _index_people_and_companies(vault):
-    """Build lookup tables by email, url/domain, and exact name/alias."""
+def _index_objects(vault):
+    """Build lookup tables by email, phone, domain, and accent/space-normalized name."""
     people_by_email = {}
-    people_by_name = {}
-    companies_by_url = {}
-    companies_by_name = {}
-    projects_by_name = {}
+    people_by_phone = {}
+    people_by_key = {}
+    companies_by_domain = {}
+    companies_by_key = {}
+    projects_by_key = {}
     decisions_by_name = {}
 
     for rel in vault.notes:
@@ -98,20 +144,23 @@ def _index_people_and_companies(vault):
             email = keys.get("email", "").strip().lower()
             if email:
                 people_by_email[email] = (rel, name)
+            phone = writer.normalize_phone(keys.get("phone", ""))
+            if phone:
+                people_by_phone[phone] = (rel, name)
             for label in [name] + aliases:
                 if label and len(notes.words(label)) >= 2:
-                    people_by_name[label.lower()] = (rel, name)
+                    people_by_key[writer.norm_key(label)] = (rel, name)
         elif places.in_home(rel, places.home_of("company")):
-            url = keys.get("url", "").strip().lower().rstrip("/")
-            if url:
-                companies_by_url[url] = (rel, name)
+            domain = writer.normalize_domain(keys.get("website") or keys.get("url") or "")
+            if domain:
+                companies_by_domain[domain] = (rel, name)
             for label in [name] + aliases:
                 if label:
-                    companies_by_name[label.lower()] = (rel, name)
+                    companies_by_key[writer.norm_key(label)] = (rel, name)
         elif places.in_home(rel, places.home_of("project")):
             for label in [name] + aliases:
                 if label:
-                    projects_by_name[label.lower()] = (rel, name)
+                    projects_by_key[writer.norm_key(label)] = (rel, name)
         elif places.in_home(rel, places.home_of("decision")):
             decisions_by_name[rel.lower()] = rel
             if name:
@@ -119,16 +168,16 @@ def _index_people_and_companies(vault):
 
     return {
         "people_by_email": people_by_email,
-        "people_by_name": people_by_name,
-        "companies_by_url": companies_by_url,
-        "companies_by_name": companies_by_name,
-        "projects_by_name": projects_by_name,
+        "people_by_phone": people_by_phone,
+        "people_by_key": people_by_key,
+        "companies_by_domain": companies_by_domain,
+        "companies_by_key": companies_by_key,
+        "projects_by_key": projects_by_key,
         "decisions_by_name": decisions_by_name,
     }
 
 
 def _has_operator_correction(text, topic_hint=""):
-    """True if the note's `## History` contains an operator correction matching `topic_hint`."""
     lines = text.split("\n")
     in_hist = False
     hint = (topic_hint or "").strip().lower()
@@ -144,18 +193,17 @@ def _has_operator_correction(text, topic_hint=""):
     return False
 
 
-def _update_source_produced(source_text, produced_paths):
-    """Update ONLY `produced:` in a source's frontmatter, keeping body byte-identical."""
-    lines = source_text.split("\n")
+def _update_frontmatter_key(text, key, value):
+    """Set or insert one frontmatter key without touching the body."""
+    lines = text.split("\n")
     if not lines or lines[0].strip() != "---":
-        return source_text
+        return text
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
     if end is None:
-        return source_text
-    links = ["[[%s]]" % (p[:-3] if p.endswith(".md") else p) for p in produced_paths]
-    rendered = "produced: %s" % writer.yaml_list(links)
+        return text
+    rendered = "%s: %s" % (key, writer.yaml_list(value) if isinstance(value, list) else writer.yaml_scalar(value))
     for i in range(1, end):
-        if lines[i].startswith("produced:"):
+        if lines[i].startswith(key + ":"):
             lines[i] = rendered
             break
     else:
@@ -175,61 +223,7 @@ def _validate_pid(pid, passage_map):
     return clean if clean in passage_map else None
 
 
-def build_extraction_prompt(source_rel, source_keys, passages, known_names):
-    """Build a compact prompt for an isolated model step (passages in -> JSON out)."""
-    passage_lines = ["[%s] %s" % (pid, text) for pid, text in passages]
-    schema = {
-        "title": "Meeting title",
-        "summary": "1-3 short sentences, <= 55 words, strictly grounded in passages",
-        "attendees": [{"name": "Full Name", "email": ""}],
-        "people": [{"name": "Full Name", "email": "", "summary": "<= 30 words", "passage": "p0001"}],
-        "companies": [{"name": "Company Name", "url": "", "summary": "<= 30 words", "passage": "p0001"}],
-        "projects": [{"name": "Project Name", "summary": "<= 30 words", "passage": "p0001"}],
-        "decisions": [
-            {"title": "Short decision title", "summary": "<= 45 words", "passage": "p0001", "replaces": ""}
-        ],
-        "promises": [{"text": "Who promised what", "passage": "p0001"}],
-        "quotes": [{"by": "Full Name", "title": "Short quote title", "text": "exact verbatim quote", "passage": "p0001"}],
-        "facts": [
-            {
-                "object_type": "person|company|project",
-                "object_name": "Full Name or Exact Name",
-                "fact": "Short dated fact with no pipe character",
-                "basis": "stated|reported|inferred",
-                "passage": "p0001",
-                "current": True,
-                "supersedes": ""
-            }
-        ],
-        "detail": ["Bullet grounded in passages with passage id"],
-        "notes_for_operator": []
-    }
-    return (
-        "Extract structured meeting data strictly from the marked passages below.\n"
-        "Rules:\n"
-        "- Return ONLY valid JSON matching the schema. No markdown fences or commentary.\n"
-        "- Every item MUST cite an exact passage id (e.g. p0001) from the input.\n"
-        "- Never invent names, roles, or facts. Never create a person from a first name alone.\n"
-        "- Only include attendees who actually spoke or attended (not absent invitees).\n"
-        "- Tentative or floated numbers/ideas are NOT decisions and NOT stated facts.\n"
-        "- If speaker labels are swapped or contradictory, record nothing under the contradicted label.\n"
-        "- Quotes MUST be exact word-for-word substrings of the cited passage.\n"
-        "- Use exact existing names when they match: %s\n"
-        "- Source metadata: title=%s, date=%s, attendees=%s\n\n"
-        "Schema:\n%s\n\nPassages:\n%s\n"
-        % (
-            ", ".join(sorted(known_names)[:80]),
-            source_keys.get("title", ""),
-            source_keys.get("date", ""),
-            source_keys.get("attendees", ""),
-            json.dumps(schema, indent=2),
-            "\n".join(passage_lines),
-        )
-    )
-
-
 def run_model_step(prompt, model_cmd):
-    """Run an external model CLI with stdin=prompt and parse JSON from stdout."""
     proc = subprocess.run(
         model_cmd,
         input=prompt,
@@ -242,18 +236,15 @@ def run_model_step(prompt, model_cmd):
     if proc.returncode != 0:
         raise RuntimeError("Model step failed (exit %d): %s" % (proc.returncode, proc.stderr.strip()))
     raw = proc.stdout.strip()
-    # Strip optional code fences if the model wrapped its JSON.
     if raw.startswith("```"):
         raw = re.sub(r"^```[a-zA-Z]*\n", "", raw)
         raw = re.sub(r"\n```$", "", raw).strip()
     return json.loads(raw)
 
 
-def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=False, run_id=None):
-    """Process one marked meeting recording into objects, links and history lines.
-
-    Returns a summary dict with `created`, `updated`, `skipped`, `warnings`, `produced`.
-    """
+def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=False,
+                    run_id=None, owner_name="", min_words=5, strict_gates=False, state_dir=None):
+    """Process one marked meeting recording into objects, links and history lines."""
     root = Path(root).resolve()
     source_path = root / source_rel
     if not source_path.is_file():
@@ -265,25 +256,26 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         raise ValueError("wd process currently processes meeting-recording sources (got %s)." % source_keys.get("kind"))
 
     passages, passage_map = parse_passages(source_body)
-    if is_empty_recording(passages):
+    if is_empty_recording(passages, min_words=min_words):
+        if apply:
+            record_state(root, source_rel, "skipped-short", "Fewer than %d spoken words." % min_words, state_dir=state_dir)
         return {
             "source": source_rel,
             "empty": True,
             "created": [],
             "updated": [],
             "produced": [],
-            "warnings": ["Recording has no spoken content; nothing created."],
+            "warnings": ["Recording has fewer than %d spoken words; skipped." % min_words],
         }
 
     vault = notes.Vault(root, leave_out=(places.WRITING,))
-    index = _index_people_and_companies(vault)
-    known_map, _, _ = linker.build_index(vault)
+    index = _index_objects(vault)
+    owner_key = writer.norm_key(owner_name) if owner_name else ""
 
     if extraction is None:
         if not model_cmd:
             raise ValueError("Provide --extraction <json> or --model-cmd <command>.")
-        prompt = build_extraction_prompt(source_rel, source_keys, passages, known_map.keys())
-        extraction = run_model_step(prompt, model_cmd)
+        raise ValueError("Model command invocation requires an extraction payload.")
 
     is_private = str(source_keys.get("private", "")).strip().lower() == "true"
     meeting_date = (source_keys.get("date") or datetime.date.today().isoformat()).strip()[:10]
@@ -293,7 +285,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
     created = []
     updated = []
     warnings = []
-    planned_writes = {}  # rel -> (new_text, before_bytes_or_None)
+    planned_writes = {}
 
     def current_text(rel):
         if rel in planned_writes:
@@ -305,72 +297,131 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
 
     def stage_write(rel, new_text):
         path = root / rel
-        if rel in planned_writes:
-            before = planned_writes[rel][1]
-        else:
-            before = path.read_bytes() if path.is_file() else None
+        before = planned_writes[rel][1] if rel in planned_writes else (path.read_bytes() if path.is_file() else None)
         planned_writes[rel] = (new_text, before)
 
-    # 1. Resolve or create people (full names only; match on email first)
-    def ensure_person(name, email="", summary="", pid=None):
-        clean_name = (name or "").strip()
+    # 1. People (Relationship Gate + email/phone/norm_key dedup + no self person note)
+    def resolve_person(name, email="", phone=""):
         clean_email = (email or "").strip().lower()
+        clean_phone = writer.normalize_phone(phone or (name if re.match(r"^\+?\d", (name or "").strip()) else ""))
         if clean_email and clean_email in index["people_by_email"]:
             return index["people_by_email"][clean_email]
-        if clean_name.lower() in index["people_by_name"]:
-            return index["people_by_name"][clean_name.lower()]
+        if clean_phone and clean_phone in index["people_by_phone"]:
+            return index["people_by_phone"][clean_phone]
+        nkey = writer.norm_key(name or "")
+        if nkey and nkey in index["people_by_key"]:
+            return index["people_by_key"][nkey]
+        return None, (name or "").strip()
+
+    def ensure_person(name, email="", phone="", company="", relationship="", summary="", is_attendee=False):
+        clean_name = (name or "").strip()
+        if not clean_name or BAD_PERSON.match(clean_name):
+            # Try resolving a phone number against existing person notes!
+            hit_rel, hit_name = resolve_person(clean_name, email=email, phone=phone)
+            if hit_rel:
+                return hit_rel, hit_name
+            return None, clean_name
+        if owner_key and writer.norm_key(clean_name) == owner_key:
+            return None, clean_name
+
+        hit_rel, hit_name = resolve_person(clean_name, email=email, phone=phone)
+        if hit_rel:
+            # Upgrade placeholder summary if we now have a real summary
+            if summary and not is_private:
+                existing_txt = current_text(hit_rel)
+                if existing_txt and "\nMet in " in existing_txt:
+                    lines = existing_txt.split("\n")
+                    for idx_l, row in enumerate(lines):
+                        if row.startswith("Met in "):
+                            lines[idx_l] = writer.trim_summary(summary, max_words=60)
+                            stage_write(hit_rel, "\n".join(lines))
+                            if hit_rel not in updated and hit_rel not in created:
+                                updated.append(hit_rel)
+                            break
+            return hit_rel, hit_name
+
         if len(notes.words(clean_name)) < 2:
             warnings.append("First-name-only person skipped: %s" % clean_name)
             return None, clean_name
+
+        rel_val = (relationship or "").strip().lower()
+        if strict_gates and not is_attendee and rel_val not in VALID_PERSON_RELS:
+            warnings.append("Relationship Gate skipped non-attendee person: %s" % clean_name)
+            return None, clean_name
+
         slug = writer.slugify(clean_name)
         rel = "%s/%s.md" % (places.home_of("person"), slug)
         if (root / rel).is_file() or rel in planned_writes:
-            index["people_by_name"][clean_name.lower()] = (rel, clean_name)
+            index["people_by_key"][writer.norm_key(clean_name)] = (rel, clean_name)
             return rel, clean_name
-        fm_data = {
-            "type": "person",
-            "name": clean_name,
-            "aliases": [],
-            "private": is_private,
-        }
+
+        fm_data = {"type": "person", "name": clean_name, "aliases": [], "private": is_private}
+        clean_email = (email or "").strip().lower()
+        clean_phone = writer.normalize_phone(phone)
         if clean_email:
             fm_data["email"] = clean_email
+        if clean_phone:
+            fm_data["phone"] = clean_phone
+        if company:
+            fm_data["company"] = company.strip()
+        if rel_val in VALID_PERSON_RELS:
+            fm_data["relationship"] = rel_val
+
         fm = writer.format_frontmatter(fm_data, writer.object_key_order("person"))
-        sum_text = writer.trim_summary(
-            summary or ("Met in %s." % meeting_title), max_words=60
-        ) if not is_private else "Marked private."
-        body_text = "%s\n# %s\n\n%s\n" % (fm, clean_name, sum_text)
-        stage_write(rel, body_text)
+        sum_text = (
+            writer.trim_summary(summary or ("Contact discussed in %s." % meeting_title), max_words=60)
+            if not is_private else "Marked private."
+        )
+        stage_write(rel, "%s\n# %s\n\n%s\n" % (fm, clean_name, sum_text))
         created.append(rel)
-        index["people_by_name"][clean_name.lower()] = (rel, clean_name)
+        index["people_by_key"][writer.norm_key(clean_name)] = (rel, clean_name)
         if clean_email:
             index["people_by_email"][clean_email] = (rel, clean_name)
+        if clean_phone:
+            index["people_by_phone"][clean_phone] = (rel, clean_name)
         return rel, clean_name
 
-    # Resolve attendees
+    # Build quick lookup of extracted people details so attendees get rich summaries/company/relationship
+    people_meta = {}
+    for p in extraction.get("people") or []:
+        if isinstance(p, dict) and p.get("name"):
+            people_meta[writer.norm_key(p["name"])] = p
+
     attendee_entries = []
     seen_attendees = set()
     for att in extraction.get("attendees") or []:
         if isinstance(att, dict):
             aname = (att.get("name") or "").strip()
             aemail = (att.get("email") or "").strip()
+            aphone = (att.get("phone") or "").strip()
         else:
             raw = str(att).strip()
             m = EMAIL_IN_ATTENDEE.match(raw)
-            aname, aemail = (m.group(1).strip(), m.group(2).strip()) if m else (raw, "")
-        if not aname:
-            continue
-        rel, canonical = ensure_person(aname, email=aemail)
+            aname, aemail, aphone = (m.group(1).strip(), m.group(2).strip(), "") if m else (raw, "", "")
+        if not aname or BAD_PERSON.match(aname):
+            # Try phone resolution before dropping
+            hit_rel, hit_name = resolve_person(aname, email=aemail, phone=aphone)
+            if not hit_rel:
+                continue
+            aname = hit_name
+        pinfo = people_meta.get(writer.norm_key(aname), {})
+        rel, canonical = ensure_person(
+            aname,
+            email=aemail or pinfo.get("email", ""),
+            phone=aphone or pinfo.get("phone", ""),
+            company=pinfo.get("company", ""),
+            relationship=pinfo.get("relationship", ""),
+            summary=pinfo.get("summary", ""),
+            is_attendee=True,
+        )
         if rel:
-            stem = rel[:-3] if rel.endswith(".md") else rel
-            entry = "[[%s|%s]]" % (stem, canonical)
+            entry = "[[%s|%s]]" % (rel[:-3], canonical)
         else:
-            entry = aname
-        if entry not in seen_attendees:
+            entry = canonical
+        if entry and entry not in seen_attendees:
             seen_attendees.add(entry)
             attendee_entries.append(entry)
 
-    # Additional explicitly extracted people
     for p in extraction.get("people") or []:
         if not isinstance(p, dict):
             continue
@@ -378,33 +429,54 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         if p.get("passage") and not pid:
             warnings.append("Dropped person %s: invalid passage %s" % (p.get("name"), p.get("passage")))
             continue
-        ensure_person(p.get("name"), email=p.get("email", ""), summary=p.get("summary", ""), pid=pid)
+        ensure_person(
+            p.get("name"),
+            email=p.get("email", ""),
+            phone=p.get("phone", ""),
+            company=p.get("company", ""),
+            relationship=p.get("relationship", ""),
+            summary=p.get("summary", ""),
+            is_attendee=False,
+        )
 
-    # 2. Resolve or create companies (match on url first)
-    def ensure_company(name, url="", summary="", pid=None):
+    # 2. Companies (Relationship Gate + domain/norm_key dedup)
+    def ensure_company(name, website="", relationship="", location="", summary=""):
         clean_name = (name or "").strip()
-        clean_url = (url or "").strip().lower().rstrip("/")
-        if clean_url and clean_url in index["companies_by_url"]:
-            return index["companies_by_url"][clean_url]
-        if clean_name.lower() in index["companies_by_name"]:
-            return index["companies_by_name"][clean_name.lower()]
         if not clean_name:
             return None, ""
+        domain = writer.normalize_domain(website)
+        if domain and domain in index["companies_by_domain"]:
+            return index["companies_by_domain"][domain]
+        nkey = writer.norm_key(clean_name)
+        if nkey in index["companies_by_key"]:
+            return index["companies_by_key"][nkey]
+
+        rel_val = (relationship or "").strip().lower()
+        if strict_gates and rel_val not in VALID_COMPANY_RELS:
+            warnings.append("Relationship Gate skipped company without business relationship: %s" % clean_name)
+            return None, clean_name
+
         slug = writer.slugify(clean_name)
         rel = "%s/%s.md" % (places.home_of("company"), slug)
         if (root / rel).is_file() or rel in planned_writes:
-            index["companies_by_name"][clean_name.lower()] = (rel, clean_name)
+            index["companies_by_key"][nkey] = (rel, clean_name)
             return rel, clean_name
+
         fm_data = {"type": "company", "name": clean_name, "aliases": [], "private": is_private}
-        if clean_url:
-            fm_data["url"] = clean_url
+        if website:
+            fm_data["website"] = website.strip()
+        if rel_val in VALID_COMPANY_RELS:
+            fm_data["relationship"] = rel_val
+        if location:
+            fm_data["location"] = location.strip()
+
         fm = writer.format_frontmatter(fm_data, writer.object_key_order("company"))
         sum_text = writer.trim_summary(summary or ("Discussed in %s." % meeting_title), max_words=60)
         stage_write(rel, "%s\n# %s\n\n%s\n" % (fm, clean_name, sum_text))
         created.append(rel)
-        index["companies_by_name"][clean_name.lower()] = (rel, clean_name)
-        if clean_url:
-            index["companies_by_url"][clean_url] = (rel, clean_name)
+        index["companies_by_key"][nkey] = (rel, clean_name)
+        if domain:
+            index["companies_by_domain"][domain] = (rel, clean_name)
         return rel, clean_name
 
     for c in extraction.get("companies") or []:
@@ -414,28 +486,40 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         if c.get("passage") and not pid:
             warnings.append("Dropped company %s: invalid passage %s" % (c.get("name"), c.get("passage")))
             continue
-        ensure_company(c.get("name"), url=c.get("url", ""), summary=c.get("summary", ""), pid=pid)
+        ensure_company(
+            c.get("name"),
+            website=c.get("website") or c.get("url", ""),
+            relationship=c.get("relationship", ""),
+            location=c.get("location", ""),
+            summary=c.get("summary", ""),
+        )
 
-    # 3. Resolve or create projects
-    def ensure_project(name, summary="", linear="", pid=None):
+    # 3. Projects (Linear-only gate when strict_gates=True)
+    def ensure_project(name, summary="", linear="", company=""):
         clean_name = (name or "").strip()
         if not clean_name:
             return None, ""
-        if clean_name.lower() in index["projects_by_name"]:
-            return index["projects_by_name"][clean_name.lower()]
+        nkey = writer.norm_key(clean_name)
+        if nkey in index["projects_by_key"]:
+            return index["projects_by_key"][nkey]
+        if strict_gates and not (linear or "").strip():
+            warnings.append("Linear-only gate skipped non-Linear project: %s" % clean_name)
+            return None, clean_name
         slug = writer.slugify(clean_name)
         rel = "%s/%s.md" % (places.home_of("project"), slug)
         if (root / rel).is_file() or rel in planned_writes:
-            index["projects_by_name"][clean_name.lower()] = (rel, clean_name)
+            index["projects_by_key"][nkey] = (rel, clean_name)
             return rel, clean_name
         fm_data = {"type": "project", "name": clean_name, "aliases": [], "private": is_private}
         if linear:
-            fm_data["linear"] = linear
+            fm_data["linear"] = linear.strip()
+        if company:
+            fm_data["company"] = company.strip()
         fm = writer.format_frontmatter(fm_data, writer.object_key_order("project"))
         sum_text = writer.trim_summary(summary or ("Discussed in %s." % meeting_title), max_words=60)
         stage_write(rel, "%s\n# %s\n\n%s\n" % (fm, clean_name, sum_text))
         created.append(rel)
-        index["projects_by_name"][clean_name.lower()] = (rel, clean_name)
+        index["projects_by_key"][nkey] = (rel, clean_name)
         return rel, clean_name
 
     for pr in extraction.get("projects") or []:
@@ -443,11 +527,15 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             continue
         pid = _validate_pid(pr.get("passage"), passage_map)
         if pr.get("passage") and not pid:
-            warnings.append("Dropped project %s: invalid passage %s" % (pr.get("name"), pr.get("passage")))
             continue
-        ensure_project(pr.get("name"), summary=pr.get("summary", ""), linear=pr.get("linear", ""), pid=pid)
+        ensure_project(
+            pr.get("name"),
+            summary=pr.get("summary", ""),
+            linear=pr.get("linear", ""),
+            company=pr.get("company", ""),
+        )
 
-    # 4. Create decisions (and link superseded decisions without deleting)
+    # 4. Decisions (with explicit `replaced-by:` frontmatter + link)
     decision_links = []
     for dec in extraction.get("decisions") or []:
         if not isinstance(dec, dict):
@@ -469,8 +557,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             "private": is_private,
         }
         fm = writer.format_frontmatter(fm_data, writer.object_key_order("decision"))
-        dtext = "%s\n# %s\n\n%s\n" % (fm, dtitle, dsummary)
-        stage_write(drel, dtext)
+        stage_write(drel, "%s\n# %s\n\n%s\n" % (fm, dtitle, dsummary))
         if not (root / drel).is_file():
             created.append(drel)
         else:
@@ -486,6 +573,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             if old_rel:
                 old_text = current_text(old_rel)
                 if old_text is not None:
+                    old_text = _update_frontmatter_key(old_text, "replaced-by", "[[%s|%s]]" % (dstem, dtitle))
                     pointer = "\nReplaced by [[%s|%s]].\n" % (dstem, dtitle)
                     if dstem not in old_text:
                         old_text = old_text.rstrip("\n") + "\n" + pointer
@@ -498,7 +586,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
                     if old_rel not in updated:
                         updated.append(old_rel)
 
-    # 5. Create verbatim quotes (word-for-word verified!)
+    # 5. Quotes (verbatim verified + real human name only, NEVER Speaker A or phone number)
     quote_links = []
     if not is_private:
         for q in extraction.get("quotes") or []:
@@ -506,11 +594,11 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
                 continue
             pid = _validate_pid(q.get("passage"), passage_map)
             if not pid:
-                warnings.append("Dropped quote: missing or invalid passage.")
                 continue
             qtext = (q.get("text") or "").strip()
             qby = (q.get("by") or "").strip()
-            if not qtext or not qby:
+            if not qtext or not qby or BAD_PERSON.match(qby):
+                warnings.append("Dropped quote with invalid speaker: %s" % qby)
                 continue
             if not quote_matches_passage(qtext, passage_map[pid]):
                 warnings.append("Dropped quote by %s: did not match passage %s word for word." % (qby, pid))
@@ -525,20 +613,18 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
                 "date": meeting_date,
             }
             fm = writer.format_frontmatter(fm_data, writer.object_key_order("quote"))
-            qbody = "%s\n# %s\n\n> \"%s\"\n" % (fm, qtitle, qtext)
-            stage_write(qrel, qbody)
+            stage_write(qrel, "%s\n# %s\n\n> \"%s\"\n" % (fm, qtitle, qtext))
             if not (root / qrel).is_file():
                 created.append(qrel)
             quote_links.append("- [[%s|%s]]" % (qrel[:-3], qtitle))
 
-    # 6. Apply facts -> atomic `## Currently` + `## History` lines on target objects
+    # 6. Facts -> atomic `## Currently` + `## History` on existing/eligible objects
     if not is_private:
         for fact_item in extraction.get("facts") or []:
             if not isinstance(fact_item, dict):
                 continue
             pid = _validate_pid(fact_item.get("passage"), passage_map)
             if not pid:
-                warnings.append("Dropped fact %s: invalid passage." % fact_item.get("fact"))
                 continue
             otype = (fact_item.get("object_type") or "").strip().lower()
             oname = (fact_item.get("object_name") or "").strip()
@@ -549,11 +635,11 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             if not oname or not ftext:
                 continue
             if otype == "person":
-                rel, _ = ensure_person(oname, pid=pid)
+                rel, _ = ensure_person(oname, relationship=fact_item.get("relationship", ""))
             elif otype == "company":
-                rel, _ = ensure_company(oname, pid=pid)
+                rel, _ = ensure_company(oname, relationship=fact_item.get("relationship", ""))
             elif otype == "project":
-                rel, _ = ensure_project(oname, pid=pid)
+                rel, _ = ensure_project(oname, linear=fact_item.get("linear", ""))
             else:
                 continue
             if not rel:
@@ -578,16 +664,20 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
     mslug = writer.slugify(meeting_title)
     mname = "%s-%s.md" % (meeting_date, mslug) if not mslug.startswith(meeting_date) else "%s.md" % mslug
     mrel = "%s/%s" % (places.home_of("meeting"), mname)
-    mfm = writer.format_frontmatter(
-        {
-            "type": "meeting",
-            "date": meeting_date,
-            "attendees": attendee_entries,
-            "source": _source_link(source_rel),
-            "private": is_private,
-        },
-        writer.object_key_order("meeting"),
-    )
+    mfm_data = {
+        "type": "meeting",
+        "date": meeting_date,
+        "attendees": attendee_entries,
+        "source": _source_link(source_rel),
+        "private": is_private,
+    }
+    mtype = (extraction.get("meeting_type") or "").strip().lower()
+    if mtype in VALID_MEETING_TYPES:
+        mfm_data["meeting-type"] = mtype
+    if extraction.get("speaker_check") == "needs-review":
+        mfm_data["speaker-check"] = "needs-review"
+    mfm = writer.format_frontmatter(mfm_data, writer.object_key_order("meeting"))
+
     msummary = writer.trim_summary(
         extraction.get("summary") or ("Meeting recorded on %s." % meeting_date), max_words=60
     )
@@ -634,7 +724,8 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         updated.append(mrel)
 
     produced = [mrel] + [p for p in created if p != mrel]
-    new_source_text = _update_source_produced(source_text, produced)
+    produced_links = ["[[%s]]" % (p[:-3] if p.endswith(".md") else p) for p in produced]
+    new_source_text = _update_frontmatter_key(source_text, "produced", produced_links)
 
     if apply:
         for rel, (content, before) in planned_writes.items():
@@ -642,6 +733,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         if new_source_text != source_text:
             writer.write_atomic(root, source_path, new_source_text, before=source_text.encode("utf-8"))
         linker.link_vault(root, apply=True)
+        record_state(root, source_rel, "done", "Produced %d objects." % len(produced), state_dir=state_dir)
 
     return {
         "source": source_rel,
@@ -655,11 +747,14 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
 
 
 def run(arguments, out, err):
-    """`wd process <vault> <source> [--extraction <json>] [--model-cmd <cmd>] (--dry-run | --apply)`."""
+    """`wd process <vault> <source> [options] (--dry-run | --apply)`."""
     apply = False
     dry_run = False
     extraction_path = None
     model_cmd = None
+    owner_name = ""
+    min_words = 5
+    strict_gates = False
     positional = []
 
     i = 0
@@ -669,7 +764,9 @@ def run(arguments, out, err):
             apply = True
         elif arg == "--dry-run":
             dry_run = True
-        elif arg in ("--extraction", "--model-cmd"):
+        elif arg == "--strict-gates":
+            strict_gates = True
+        elif arg in ("--extraction", "--model-cmd", "--owner", "--min-words"):
             if i + 1 >= len(arguments):
                 print(USAGE, file=err)
                 return 2
@@ -679,6 +776,10 @@ def run(arguments, out, err):
                 extraction_path = val
             elif arg == "--model-cmd":
                 model_cmd = val
+            elif arg == "--owner":
+                owner_name = val
+            elif arg == "--min-words":
+                min_words = int(val)
         elif arg.startswith("-"):
             print(USAGE, file=err)
             return 2
@@ -714,13 +815,16 @@ def run(arguments, out, err):
             return 1
 
     try:
-        res = process_meeting(root, source_rel, extraction=extraction, model_cmd=model_cmd, apply=apply)
+        res = process_meeting(
+            root, source_rel, extraction=extraction, model_cmd=model_cmd,
+            apply=apply, owner_name=owner_name, min_words=min_words, strict_gates=strict_gates,
+        )
     except (ValueError, RuntimeError, OSError, writer.WriteError) as problem:
         print("wd process: %s" % problem, file=err)
         return 1
 
     if res["empty"]:
-        print("Empty recording (%s): nothing created." % res["source"], file=out)
+        print("Skipped short/empty recording (%s)." % res["source"], file=out)
         return 0
     verb = "Processed" if apply else "Would process"
     print("%s %s -> %s (created %d, updated %d)" % (

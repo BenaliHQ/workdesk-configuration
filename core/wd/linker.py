@@ -173,6 +173,32 @@ def _link_attendees_frontmatter(text, known):
     return "\n".join(lines), added, first_names
 
 
+def _link_frontmatter_refs(text, known):
+    """Upgrade plain-text `by:`, `from:`, and `company:` frontmatter refs when an exact object exists."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return text, 0
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return text, 0
+    wanted = {"by": "person", "from": "person", "company": "company"}
+    added = 0
+    for i in range(1, end):
+        for key, expected_kind in wanted.items():
+            prefix = key + ":"
+            if not lines[i].startswith(prefix):
+                continue
+            val = notes.plain(lines[i][len(prefix):])
+            if not val or "[[" in val:
+                continue
+            hit = known.get(val)
+            if hit and hit[1] == expected_kind:
+                target = hit[0][:-3] if hit[0].endswith(".md") else hit[0]
+                lines[i] = "%s: %s" % (key, writer.yaml_scalar("[[%s|%s]]" % (target, val)))
+                added += 1
+    return "\n".join(lines), added
+
+
 def link_note_text(rel, text, pattern, known, own_names):
     """Return (updated_text, links_added, first_name_attendees)."""
     total_added = 0
@@ -180,6 +206,8 @@ def link_note_text(rel, text, pattern, known, own_names):
     if places.in_home(rel, places.home_of("meeting")):
         text, att_added, first_names = _link_attendees_frontmatter(text, known)
         total_added += att_added
+    text, fm_added = _link_frontmatter_refs(text, known)
+    total_added += fm_added
 
     lines = text.split("\n")
     start = 0
