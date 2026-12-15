@@ -159,7 +159,28 @@ def apply_fix(root, text, object_name=None, source_ref="operator-fix",
 
 
 def run_fix(arguments, out, err):
-    """`wd fix <vault> "<text>" [--object "<name>"] [--supersedes "<old>"] [--source "<ref>"] (--dry-run | --apply)`."""
+    """`wd fix <vault> "<text>"` or `wd fix --merge <vault> <keep> <dup>`."""
+    if arguments and arguments[0] == "--merge":
+        from wd import merge as merger
+        usage = "usage: wd fix --merge <vault> <keep-rel> <dup-rel> (--dry-run | --apply)"
+        rest = arguments[1:]
+        modes = [a for a in rest if a in ("--dry-run", "--apply")]
+        pos = [a for a in rest if a not in ("--dry-run", "--apply")]
+        if len(modes) != 1 or len(pos) != 3:
+            print(usage, file=err)
+            return 2
+        apply = modes[0] == "--apply"
+        try:
+            res = merger.merge_objects(pos[0], pos[1], pos[2], apply=apply)
+        except (ValueError, OSError, writer.WriteError) as problem:
+            print("wd fix --merge: %s" % problem, file=err)
+            return 1
+        verb = "Merged" if apply else "Would merge"
+        print("%s %s into %s (rewrote %d notes)." % (
+            verb, res["removed"], res["kept"], len(res["rewritten_notes"])
+        ), file=out)
+        return 0
+
     usage = (
         "usage: wd fix <vault> \"<text>\" [--object \"<name>\"] "
         "[--supersedes \"<text>\"] [--source \"<ref>\"] (--dry-run | --apply)"

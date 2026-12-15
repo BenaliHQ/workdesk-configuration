@@ -23,7 +23,7 @@ for folder in (CORE, TESTS):
     if str(folder) not in sys.path:
         sys.path.insert(0, str(folder))
 
-from wd import check, cli, ingest, init, linker, notes, ops, process, sessions, writer  # noqa: E402
+from wd import check, cli, config, ingest, init, linker, merge, notes, ops, process, sessions, watch, writer  # noqa: E402
 
 
 class IngestTests(unittest.TestCase):
@@ -313,6 +313,40 @@ class ProcessCasesTests(unittest.TestCase):
             row = sessions.get_session("sess-1", state_dir=state)
             self.assertNotIn("HUGE DUMP", row["body"])
             self.assertIn("Assistant: hello", row["body"])
+
+    def test_config_merge_and_watch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            vault = Path(folder) / "vault"
+            state = Path(folder) / "state"
+            cfg_path = Path(folder) / "config.json"
+            init.make(vault, with_samples=True)
+
+            # Config save/load
+            config.save({"owner_name": "Robin Hale", "linear_team_id": "TEAM-1"}, path=cfg_path)
+            loaded = config.load(path=cfg_path)
+            self.assertEqual(loaded["owner_name"], "Robin Hale")
+            self.assertEqual(loaded["linear_team_id"], "TEAM-1")
+
+            # Merge duplicate company into Acme
+            dup_co = vault / "objects/companies/acme-inc.md"
+            dup_co.write_text(
+                "---\ntype: company\nname: Acme Inc\naliases: []\nprivate: false\nwebsite: https://acme.example\n---\n"
+                "# Acme Inc\n\nDuplicate entry.\n",
+                encoding="utf-8",
+            )
+            sam = vault / "objects/people/sam-rivera.md"
+            sam.write_text(sam.read_text(encoding="utf-8") + "\nAlso works with [[objects/companies/acme-inc|Acme Inc]].\n", encoding="utf-8")
+            res = merge.merge_objects(vault, "objects/companies/acme.md", "objects/companies/acme-inc.md", apply=True)
+            self.assertFalse(dup_co.exists())
+            self.assertIn("Acme Inc", res["aliases"])
+            self.assertIn("objects/people/sam-rivera.md", res["rewritten_notes"])
+            self.assertEqual(check.check(vault)["problems"], [])
+
+            # Watch report surfaces new companies & speech-only people
+            rep = watch.inspect_vault(vault, state_dir=state, cfg=loaded)
+            self.assertGreaterEqual(len(rep["new_companies"]), 1)
+            md = watch.format_review_markdown(rep)
+            self.assertIn("New companies to verify", md)
 
 
 if __name__ == "__main__":

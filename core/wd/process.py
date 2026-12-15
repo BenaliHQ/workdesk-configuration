@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from wd import check, declarations, linker, notes, places, writer
+from wd import check, config, declarations, linker, notes, places, writer
 
 PASSAGE_RE = re.compile(r"^(.*?)(?:^|[ \t])\^(p\d+)[ \t]*$", re.DOTALL)
 EMAIL_IN_ATTENDEE = re.compile(r"^(.*?)\s*<([^>]+)>$")
@@ -211,9 +211,13 @@ def _update_frontmatter_key(text, key, value):
     return "\n".join(lines)
 
 
-def _source_link(source_rel, pid=None):
+def _source_link(source_rel, pid=None, label=None):
     stem = source_rel[:-3] if source_rel.endswith(".md") else source_rel
-    return "[[%s#^%s]]" % (stem, pid) if pid else "[[%s]]" % stem
+    target = "%s#^%s" % (stem, pid) if pid else stem
+    if label:
+        clean_label = str(label).replace("|", "-").strip()
+        return "[[%s|%s]]" % (target, clean_label)
+    return "[[%s]]" % target
 
 
 def _validate_pid(pid, passage_map):
@@ -553,7 +557,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         fm_data = {
             "type": "decision",
             "date": meeting_date,
-            "source": _source_link(source_rel, pid),
+            "source": _source_link(source_rel, pid, label=meeting_title),
             "private": is_private,
         }
         fm = writer.format_frontmatter(fm_data, writer.object_key_order("decision"))
@@ -563,7 +567,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         else:
             updated.append(drel)
         dstem = drel[:-3]
-        decision_links.append("- [[%s|%s]] (%s)" % (dstem, dtitle, _source_link(source_rel, pid)))
+        decision_links.append("- [[%s|%s]] (%s)" % (dstem, dtitle, _source_link(source_rel, pid, label=meeting_title)))
 
         replaces = (dec.get("replaces") or "").strip()
         if replaces:
@@ -608,7 +612,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             fm_data = {
                 "type": "quote",
                 "by": qby,
-                "source": _source_link(source_rel, pid),
+                "source": _source_link(source_rel, pid, label=meeting_title),
                 "private": False,
                 "date": meeting_date,
             }
@@ -647,14 +651,15 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             obj_text = current_text(rel)
             if obj_text is None:
                 continue
-            sref = _source_link(source_rel, pid)
+            sref_pretty = _source_link(source_rel, pid, label=meeting_title)
+            sref_plain = _source_link(source_rel, pid)
             if fact_item.get("current") and basis == "stated":
                 if not _has_operator_correction(obj_text, fact_item.get("supersedes") or ""):
                     obj_text = writer.update_currently(
-                        obj_text, ftext, meeting_date, sref,
+                        obj_text, ftext, meeting_date, sref_pretty,
                         supersedes=fact_item.get("supersedes") or None,
                     )
-            hline = writer.format_history_line(meeting_date, ftext, basis, sref, run_id)
+            hline = writer.format_history_line(meeting_date, ftext, basis, sref_plain, run_id)
             obj_text = writer.insert_history_line(obj_text, hline)
             stage_write(rel, obj_text)
             if rel not in created and rel not in updated:
@@ -668,7 +673,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
         "type": "meeting",
         "date": meeting_date,
         "attendees": attendee_entries,
-        "source": _source_link(source_rel),
+        "source": _source_link(source_rel, label="%s (recording)" % meeting_title),
         "private": is_private,
     }
     mtype = (extraction.get("meeting_type") or "").strip().lower()
@@ -687,7 +692,7 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
             pid = _validate_pid(prm.get("passage"), passage_map)
             ptext = (prm.get("text") or "").strip()
             if ptext and pid:
-                promise_lines.append("- %s (%s)" % (ptext, _source_link(source_rel, pid)))
+                promise_lines.append("- %s (%s)" % (ptext, _source_link(source_rel, pid, label=meeting_title)))
         elif isinstance(prm, str) and prm.strip():
             promise_lines.append("- %s" % prm.strip())
 
@@ -748,13 +753,14 @@ def process_meeting(root, source_rel, extraction=None, model_cmd=None, apply=Fal
 
 def run(arguments, out, err):
     """`wd process <vault> <source> [options] (--dry-run | --apply)`."""
+    cfg = config.load()
     apply = False
     dry_run = False
     extraction_path = None
     model_cmd = None
-    owner_name = ""
-    min_words = 5
-    strict_gates = False
+    owner_name = cfg.get("owner_name", "")
+    min_words = int(cfg.get("min_words", 5))
+    strict_gates = bool(cfg.get("strict_gates", False))
     positional = []
 
     i = 0
