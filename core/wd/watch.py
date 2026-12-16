@@ -164,33 +164,100 @@ def post_linear_issue(title, description, team_id, api_key):
 
 
 def run(arguments, out, err):
-    """`wd tick <vault> [--watch] [--linear] (--dry-run | --apply)`."""
-    usage = "usage: wd tick <vault> [--watch] [--linear] (--dry-run | --apply)"
+    """`wd tick <vault> [--watch] [--linear] [--serve] [--scan] (--dry-run | --apply)`."""
+    usage = (
+        "usage: wd tick <vault> [--watch] [--linear] (--dry-run | --apply)\n"
+        "       wd tick <vault> --scan [--sample N]\n"
+        "       wd tick <vault> --serve [--host 127.0.0.1] [--port 8765] [--dry-run | --live] [--sample N]\n"
+        "       wd tick <vault> --reset-dry-run | --replay-dry-run | --validator-status"
+    )
     apply = False
     dry_run = False
+    live = False
     use_linear = False
+    serve_mode = False
+    scan_mode = False
+    reset_dry = False
+    replay_dry = False
+    val_status = False
+    host = "127.0.0.1"
+    port = 8765
+    sample_limit = None
     positional = []
-    for arg in arguments:
+    i = 0
+    while i < len(arguments):
+        arg = arguments[i]
         if arg == "--apply":
             apply = True
         elif arg == "--dry-run":
             dry_run = True
+        elif arg == "--live":
+            live = True
         elif arg == "--linear":
             use_linear = True
         elif arg == "--watch":
-            continue
+            pass
+        elif arg == "--serve":
+            serve_mode = True
+        elif arg == "--scan":
+            scan_mode = True
+        elif arg == "--reset-dry-run":
+            reset_dry = True
+        elif arg == "--replay-dry-run":
+            replay_dry = True
+        elif arg == "--validator-status":
+            val_status = True
+        elif arg == "--host" and i + 1 < len(arguments):
+            i += 1
+            host = arguments[i]
+        elif arg == "--port" and i + 1 < len(arguments):
+            i += 1
+            port = int(arguments[i])
+        elif arg == "--sample" and i + 1 < len(arguments):
+            i += 1
+            sample_limit = int(arguments[i])
         elif arg.startswith("-"):
             print(usage, file=err)
             return 2
         else:
             positional.append(arg)
-    if len(positional) != 1 or (apply == dry_run):
+        i += 1
+
+    if len(positional) != 1:
         print(usage, file=err)
         return 2
     root = Path(positional[0]).expanduser()
     if not root.is_dir():
         print("wd tick: there is no vault at %s." % root, file=err)
         return 1
+
+    if scan_mode or serve_mode or reset_dry or replay_dry or val_status:
+        from wd import validator_db, validator_scan, validator_server
+        db = validator_db.ValidatorDB()
+        if reset_dry:
+            n = db.reset_dry_run()
+            print("Reset %d dry-run card(s) back to pending." % n, file=out)
+            return 0
+        if replay_dry:
+            n = db.replay_dry_run()
+            print("Promoted %d dry-run card(s) for live execution." % n, file=out)
+            return 0
+        if val_status:
+            print(json.dumps(db.stats(), indent=2), file=out)
+            return 0
+        if scan_mode:
+            counts = validator_scan.scan_vault_to_db(root, db, limit_sample=sample_limit)
+            print("Validator scan complete: %s" % json.dumps(counts), file=out)
+            return 0
+        if serve_mode:
+            is_dry = not live
+            return validator_server.serve(
+                root, host=host, port=port, db=db, dry_run=is_dry, sample_limit=sample_limit, out=out
+            )
+
+    if apply == dry_run:
+        print(usage, file=err)
+        return 2
 
     cfg = config.load()
     report = inspect_vault(root, cfg=cfg)
